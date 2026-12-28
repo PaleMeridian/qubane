@@ -1,0 +1,13 @@
+#!/bin/sh
+# Gets Google's program, or a newer version of it when the last look was more than a day ago.
+set -e
+if [ ! -x /data/bin/agy ]; then
+    rm -f /data/bin/agy
+    curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /data/bin
+elif [ -n "$(find /data/bin/looked -mtime -1 2>/dev/null)" ]; then
+    exit 0
+else
+    agy update || true  # the one that is there still works
+fi
+/data/bin/agy --version
+touch /data/bin/looked

@@ -1,0 +1,18 @@
+# All WSL distros share one network. Two Dockers in it would undo each other's firewall rules, so Qubane's Docker gets a
+# network of its own. pasta connects that one to the internet like an ordinary program, without any rules outside.
+[Unit]
+Description=Private network for Qubane's Docker
+Before=docker.service
+[Service]
+# It keeps only the rights it needs for the private network, and gives up the others by itself.
+Type=forking
+PIDFile=/run/qubane-net.pid
+ExecStartPre=-/usr/sbin/ip netns delete qubane
+ExecStartPre=/usr/sbin/ip netns add qubane
+ExecStart=/usr/bin/pasta --quiet --runas 0 --ipv4-only --config-net --no-map-gw --map-guest-addr none --address 10.77.0.2 --netmask 24 --gateway 10.77.0.1 --ns-ifname eth0 --tcp-ports none --udp-ports none --tcp-ns none --udp-ns none --pid /run/qubane-net.pid --netns /run/netns/qubane
+# When it was restarted after a crash, Docker is still in the old one.
+ExecStartPost=-/usr/bin/systemctl --no-block try-restart docker.service
+ExecStopPost=-/usr/sbin/ip netns delete qubane
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target

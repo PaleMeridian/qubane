@@ -1,0 +1,9 @@
+/* Dark */
+:root {
+  color-scheme: dark;
+  --bg: #1d2126; --panel: #16191d; --raised: #262b31; --line: #363c44; --text: #f1f3f6; --soft: #a7b0bb; --hover: #2d333b;
+  --accent: #9fc1e8; --on-accent: #16191d; --fill: #3b689c; --on-fill: #ffffff; --write: #ffb37a; --write-bg: #3d2d20; --bad: #f2a09b; --good: #8ccba1;
+  --code: #16191d; --code-text: #dfe5ec; --mine: #2b3f57; --added: #213c2d; --removed: #4a2a2c; --shade: rgb(0 0 0 / .5);
+  --font: "Instrument Sans", system-ui, sans-serif; --mono: "Cascadia Code", "Cascadia Mono", Consolas, ui-monospace, monospace;
+  --size: 15px; --leading: 1.65; --radius: 10px; --gap: 18px; --measure: 626px;
+}

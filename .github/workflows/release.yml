@@ -1,0 +1,18 @@
+# Makes a release when a tag such as v1.0.0 is pushed. The tag has to match VERSION in qubane/__init__.py.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: The tag and the version are the same
+        run: grep -qx "VERSION = \"${GITHUB_REF_NAME#v}\"" qubane/__init__.py
+      - run: bash distro/build.sh
+      - run: gh release create "$GITHUB_REF_NAME" install.ps1 dist/qubane.wsl dist/qubane.tar.gz dist/SHA256SUMS --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

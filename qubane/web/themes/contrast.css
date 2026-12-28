@@ -1,0 +1,13 @@
+/* High contrast */
+:root {
+  color-scheme: dark;
+  --bg: #000000; --panel: #000000; --raised: #1a1a1a; --line: #ffffff; --text: #ffffff; --soft: #e2e2e2; --hover: #333333; --field: #1a1a1a;
+  --accent: #ffe14d; --on-accent: #000000; --write: #ffb74d; --write-bg: #331f00; --bad: #ff9d9d; --good: #93f0a7;
+  --code: #000000; --code-text: #ffffff; --mine: #1a1a1a; --added: #003d14; --removed: #5c0000; --shade: rgb(0 0 0 / .75);
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; --mono: "Cascadia Code", "Cascadia Mono", Consolas, ui-monospace, monospace;
+  --size: 17px; --leading: 1.6; --radius: 6px; --gap: 20px; --measure: 46rem;
+}
+.lucide { stroke-width: 2; }
+.md a, .link { text-decoration-thickness: 2px; }
+.md pre, .output, .item.user .bubble, .field, select, input[type=number], .button, .chip, dialog { border: 1px solid var(--line); }
+[role=switch] { outline: 1px solid var(--line); } [role=switch]:focus-visible, :focus-visible { outline: 3px solid var(--accent); }

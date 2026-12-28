@@ -1,0 +1,11 @@
+html { scrollbar-width: thin; }
+body { margin: 0; background: transparent; }
+#paper { outline: none; }
+#paper .docx-wrapper { background: none; padding: 16px 16px 0; align-items: safe center; }
+#paper .docx-wrapper > section.docx { box-shadow: 0 0 0 1px rgb(0 0 0 / .12); margin-bottom: 16px; }
+#paper.editing [data-p]:hover { box-shadow: -3px 0 0 rgb(0 0 0 / .12); }
+#paper.editing section { cursor: default; }
+#paper.editing [data-p] { cursor: text; }
+.fresh { animation: fresh 2.4s ease-out; }
+@keyframes fresh { from { background: #ffe9a8; } to { background: transparent; } }
+@media (prefers-reduced-motion: reduce) { .fresh { animation: none; } }

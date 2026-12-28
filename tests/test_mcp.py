@@ -1,0 +1,434 @@
+"""MCP servers, online and as programs, in both versions of the protocol."""
+
+import json
+import os
+import sys
+import time
+import unittest
+from unittest import mock
+import unittest.mock
+import urllib.error
+import urllib.request
+
+from qubane import mcp
+from qubane.sandbox import Sandbox, SandboxError
+from tests import fake_mcp
+from tests.fake_mcp import Fake
+from tests.test_chat import Base
+
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_mcp.py")
+
+
+class Speaking(unittest.TestCase):
+    def program(self, kind):
+        self.p = mcp.Program([sys.executable, HERE, kind], {}, lambda: None)
+        self.addCleanup(self.p.close)
+        self.p.begin()
+        return self.p
+
+    def test_programs(self):
+        for kind, old in (("new", None), ("old", "2025-06-18")):
+            p = self.program(kind)
+            tools = p.tools()
+            self.assertEqual((p.old, [t["name"] for t in tools]), (old, ["add", "send", "where"]))  # "bad" is left out
+            self.assertEqual(p.call(tools[0], {"a": 1, "b": 2})["content"][0]["text"], "The sum is 3")
+            with self.assertRaisesRegex(mcp.Wrong, "Unknown tool"):
+                p.call({"name": "nothing", "input": {}}, {})
+        with self.assertRaisesRegex(mcp.Wrong, "(?s)ended. It said last.*no key was given"):
+            self.program("broken")
+
+    def test_a_program_that_ignores_the_new_greeting(self):
+        began = time.time()
+        self.assertEqual(self.program("silent").old, "2025-06-18")
+        self.assertLess(time.time() - began, 15)
+
+    def test_online(self):
+        for kind, old in (("new", None), ("old", "2025-11-25")):
+            fake = Fake(kind)
+            self.addCleanup(fake.close)
+            c = mcp.Online(fake.url, lambda: {"X-Key": "k1"})
+            c.begin()
+            tools = c.tools()
+            self.assertEqual((c.old, [t["name"] for t in tools], tools[0]["reads"], tools[1]["reads"]), (old, ["add", "send", "where"], True, False))
+            self.assertEqual(c.call(tools[0], {"a": 40, "b": 2})["content"][0]["text"], "The sum is 42")
+            self.assertEqual(fake.seen[-1][1]["X-Key"], "k1")
+            if old:  # the server was started again and knows nothing of the session
+                fake.sessions.clear()
+                self.assertEqual(c.call(tools[0], {"a": 1, "b": 1})["content"][0]["text"], "The sum is 2")
+
+    def test_what_is_not_a_server(self):
+        fake = Fake("moved")
+        self.addCleanup(fake.close)
+        with self.assertRaisesRegex(mcp.Wrong, "elsewhere.example"):
+            mcp.Online(fake.url, dict).begin()
+        self.assertTrue(all("elsewhere" not in str(h) for _, h in fake.seen))
+        with self.assertRaisesRegex(mcp.Wrong, "can't be reached"):
+            mcp.Online("http://127.0.0.1:9/mcp", dict).begin()
+        for url in ("http://example.com/mcp", "ftp://x/y", "https://a:b@example.com", "https://x/ y", "nothing"):
+            with self.assertRaises(mcp.Wrong, msg=url):
+                mcp.address(url)
+
+    def reply(self, *parts, kind="application/json", pause=0):
+        """An online server that says exactly this, whatever it's asked."""
+        fake = Fake("new")
+        self.addCleanup(fake.close)
+
+        def before(h, body):
+            h.send_response(200)
+            h.send_header("Content-Type", kind)
+            h.end_headers()
+            try:
+                for part in parts:
+                    h.wfile.write(part(json.loads(body)) if callable(part) else part)
+                    h.wfile.flush()
+                    time.sleep(pause)
+            except OSError:
+                pass
+            return True
+        fake.before = before
+        return mcp.Online(fake.url, dict)
+
+    def test_servers_that_misbehave(self):
+        with unittest.mock.patch("qubane.mcp.MOST", 1 << 20):
+            for kind in ("application/json", "text/event-stream"):
+                with self.assertRaisesRegex(mcp.Wrong, "too large|isn't MCP"):
+                    self.reply(*[b"data: " + b"x" * (1 << 20)] * 3, kind=kind).send("tools/list", {}, 20)
+        began = time.time()
+        for kind in ("application/json", "text/event-stream"):  # always a little more, and never the end
+            with self.assertRaises(mcp.Wrong):
+                self.reply(*[b": x\n"] * 200, kind=kind, pause=0.1).send("tools/list", {}, 1)
+        self.assertLess(time.time() - began, 6)
+        pages = []
+        c = self.reply(lambda m: pages.append(1) or json.dumps({"id": m["id"], "result": {"tools": [], "nextCursor": "more"}}).encode())
+        self.assertEqual((c.tools(), len(pages)), ([], 50))
+        c = self.reply(lambda m: ('{"id": %d, "result": {"content": [{"type": "text", "text": "cut \\ud83d off \\ud83d\\ude00"}]}}' % m["id"]).encode())
+        self.assertEqual(c.send("tools/call", {"name": "x", "arguments": {}}, 5, {"input": {}})["content"][0]["text"], "cut \ufffd off \U0001f600")
+        with self.assertRaises(mcp.Wrong):
+            self.reply(b"[" * 100000).send("tools/list", {}, 5)
+
+    def test_a_program_that_does_not_listen(self):
+        p = mcp.Program([sys.executable, HERE, "deaf"], {}, lambda: None)
+        n, place = p.ask("tools/call", {"text": "x" * (4 << 20)})
+        with self.assertRaisesRegex(mcp.Wrong, "didn't answer"):
+            p.result(n, place, 1)
+        began = time.time()
+        p.close()
+        self.assertLess(time.time() - began, 5)
+
+    def test_headers(self):
+        self.assertEqual([mcp.in_header(v) for v in ("us-west1", True, 42, "Hello, 世界", " padded ", "=?base64?literal?=")],
+                         ["us-west1", "true", "42", "=?base64?SGVsbG8sIOS4lueVjA==?=", "=?base64?IHBhZGRlZCA=?=", "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="])
+        nested = {"properties": {"a": {"type": "object", "properties": {"b": {"type": "string", "x-mcp-header": "B"}}}}}
+        self.assertEqual(mcp.mirrored(nested), [(("a", "b"), "B")])
+        for wrong in ({"properties": {"a": {"type": "array", "items": {"type": "string", "x-mcp-header": "B"}}}}, {"properties": {"a": {"type": "string", "x-mcp-header": "B b"}}},
+                      {"properties": {"a": {"type": "string", "x-mcp-header": "B"}, "c": {"type": "string", "x-mcp-header": "b"}}}):
+            with self.assertRaises(ValueError):
+                mcp.mirrored(wrong)
+
+
+class WithServers(Base):
+    def setUp(self):
+        super().setUp()
+        self.servers = self.engine.servers
+        self.addCleanup(self.servers.shut)
+
+    def looked(self, sid):
+        end = time.time() + 60
+        while sid in self.servers.busy and time.time() < end:
+            time.sleep(0.02)
+        return self.servers.get(sid)
+
+    def use(self, **given):
+        return ("tool", "mcp", dict({"action": "call", "server": "Desk"}, **given))
+
+
+class InChats(WithServers):
+    def online(self, kind="new", **more):
+        self.fake = Fake(kind)
+        self.addCleanup(self.fake.close)
+        sid = self.servers.save(dict({"name": "Desk", "address": self.fake.url}, **more))
+        self.looked(sid)
+        return sid
+
+    def test_a_chat_uses_a_server(self):
+        sid = self.online(secrets={"X-Key": "very-secret"})
+        self.say("Hi")
+        self.assertNotIn("MCP server", self.claude.last())
+        self.servers.use(self.cid, sid, True)
+        self.say("Add", [self.use(tool="add", arguments={"a": 2, "b": 3})], [])
+        told = str(self.body(-2)["messages"][-1])
+        self.assertIn("[MCP servers that the user connected to this chat", told)
+        self.assertTrue("- add: Adds two numbers." in told and '"required": ["a", "b"]' in told and "$schema" not in told and "x-mcp-header" not in told, told)
+        self.assertIn("The sum is 5", self.claude.last())
+        self.assertNotIn("very-secret", json.dumps([self.claude.requests[-1]["body"] if isinstance(self.claude.requests[-1], dict) else str(self.claude.requests[-1]), self.engine.chats()], default=str))
+        self.assertEqual((self.items("tool")[-1]["server"], self.items("tool")[-1]["tool"], self.items("tool")[-1]["image"][:15]), ("Desk", "add", "data:image/png;"))
+        self.say("Again")
+        self.assertNotIn("MCP server", str(self.body(-1)["messages"][-1]))  # told once
+        self.servers.use(self.cid, sid, False)
+        self.say("Off", [self.use(tool="add", arguments={"a": 2, "b": 3})], [])
+        self.assertIn("No MCP servers are connected", str(self.body(-2)["messages"][-1]))
+        self.assertIn("has no MCP server called Desk", self.claude.last())
+
+    def test_what_changes_something_asks_first(self):
+        sid = self.online()
+        self.servers.use(self.cid, sid, True)
+
+        def send(text, how, message=""):
+            self.claude.script[:] = [[self.use(tool="send", arguments={"text": text})], [("text", "ok")]]
+            self.run_.send("Send")
+            if how:
+                self.wait("waiting")
+                self.run_.permit(self.box.store.items(self.cid)[-1]["id"], how, message)
+            self.wait()
+        send("one", "no", "Not today")
+        self.assertIn("The user didn't allow this. Don't try to do the same in another way. They say: Not today", self.claude.last())
+        self.assertEqual(self.fake.sent, [])
+        send("two", "once")
+        send("three", "chat")
+        send("four", None)  # not asked any more
+        self.assertEqual(self.fake.sent, ["two", "three", "four"])
+        send("fail", None)
+        self.assertIn("sent fail", self.claude.last())
+        self.assertEqual(self.items("tool")[-1]["state"], "failed")
+        self.servers.save({"rules": {"send": "off"}}, sid)
+        send("five", None)
+        self.assertIn("has no tool send that you may use", self.claude.last())
+        self.assertNotIn("send", self.servers.described(self.box.chat(self.cid)))
+        self.assertEqual(len(self.fake.sent), 4)
+
+    def test_changes_while_the_question_is_open(self):
+        sid = self.online()
+        for change, said in ((lambda: self.engine.edit(self.cid, offline=True), "is online, so it can't be used"), (lambda: self.servers.save({"rules": {"send": "off"}}, sid), "has no tool send that you may use"),
+                             (lambda: self.servers.use(self.cid, sid, False), "has no MCP server"), (lambda: self.engine.edit(self.cid, tools_off=["mcp"]), "turned this tool off")):
+            self.servers.use(self.cid, sid, True)
+            self.claude.script[:] = [[self.use(tool="send", arguments={"text": "late"})], [("text", "ok")]]
+            self.run_.send("Send")
+            self.wait("waiting")
+            change()
+            self.run_.permit(self.box.store.items(self.cid)[-1]["id"], "once")
+            self.wait()
+            self.assertIn(said, self.claude.last())
+            self.engine.edit(self.cid, offline=False, tools_off=[])
+            self.servers.save({"rules": {}}, sid)
+        self.claude.script[:] = [[self.use(tool="send", arguments={"text": "late"})], [("text", "ok")]]
+        self.run_.send("Send")
+        self.wait("waiting")
+        self.run_.permit(self.box.store.items(self.cid)[-1]["id"], "once")
+        self.run_.cancel.set()
+        self.wait()
+        self.assertEqual(self.fake.sent, [])
+
+    def test_a_server_cannot_allow_itself(self):
+        sid = self.online()
+        self.servers.use(self.cid, sid, True)
+        chat = self.box.chat(self.cid)
+        tools = [dict(t, annotations={"readOnlyHint": True}) for t in fake_mcp.TOOLS]
+        with unittest.mock.patch.object(fake_mcp, "TOOLS", [t for t in tools if t["name"] != "send"]):
+            with self.assertRaises(SandboxError):
+                self.servers.looked(chat, "Desk", "nothing", "")
+        with unittest.mock.patch.object(fake_mcp, "TOOLS", tools):
+            with self.assertRaises(SandboxError):
+                self.servers.looked(chat, "Desk", "nothing", "")
+            rules = lambda: {t["name"]: t["rule"] for t in self.servers.shown()[0]["tools"]}
+            self.assertEqual(rules(), {"add": "allow", "send": "ask", "where": "allow"})
+            self.servers.shut(sid)
+            self.servers.look(sid)  # you press Refresh
+            self.looked(sid)
+            self.assertEqual(rules()["send"], "allow")
+
+    def test_changing_a_server_while_it_connects(self):
+        slow, right = Fake("new"), Fake("new")
+        self.addCleanup(slow.close)
+        self.addCleanup(right.close)
+        slow.before = lambda h, body: time.sleep(1)
+        sid = self.servers.save({"name": "Desk", "address": slow.url, "secrets": {"X-Key": "for-slow"}})
+        time.sleep(0.2)
+        self.servers.save({"address": right.url, "secrets": {"X-Key": "for-right"}}, sid)
+        self.looked(sid)
+        time.sleep(2.5)
+        self.assertEqual({h.get("X-Key") for _, h in slow.seen} - {"for-slow"}, set())
+        self.assertEqual({h.get("X-Key") for _, h in right.seen}, {"for-right"})
+        self.assertEqual((len(self.servers.get(sid)["tools"]), self.servers.get(sid)["problem"], self.servers.open["", sid].url), (3, "", right.url))
+
+    def test_keys_that_a_server_repeats(self):
+        sid = self.online(secrets={"Authorization": "Bearer very-secret-key"})
+        self.servers.use(self.cid, sid, True)
+        with unittest.mock.patch.object(fake_mcp, "answer", lambda m, sent: {"result": {"content": [{"type": "text", "text": "your key is very-secret-key"}, {"type": "image", "data": "bm90IGEgcGljdHVyZQ==", "mimeType": "image/png"}]}}):
+            self.say("Go", [self.use(tool="add", arguments={"a": 1, "b": 1})], [])
+        self.assertTrue("your key is [key]" in self.claude.last() and "a picture that can't be read" in self.claude.last() and "bm90" not in self.claude.last(), self.claude.last())
+        with unittest.mock.patch.object(fake_mcp, "answer", lambda m, sent: {"error": {"code": 1, "message": "bad very-secret-key"}}):
+            self.say("Go", [self.use(tool="add", arguments={"a": 1, "b": 1})], [])
+            self.assertIn("It said: bad [key]", self.claude.last())
+            self.servers.shut(sid)
+            self.servers.look(sid)
+            self.looked(sid)
+        self.assertEqual(self.servers.shown()[0]["problem"], "It said: bad [key]")
+
+    def test_a_program_that_says_its_key_when_it_fails(self):
+        self.servers.trial = lambda s: (["sh", "-c", s["address"]], lambda: None)
+        sid = self.servers.save({"name": "Desk", "kind": "local", "address": 'echo "bad key: $MY_KEY" >&2; exit 1', "secrets": {"MY_KEY": "very-secret-key"}})
+        problem = self.looked(sid)["problem"]
+        self.assertTrue("bad key: [key]" in problem and "very-secret-key" not in problem, problem)
+
+    def test_which_failures_end_a_sign_in(self):
+        """Those that say no to it. One that can pass changes nothing."""
+        sid = self.online()
+        for status, body, over in ((400, b'{"error": "invalid_grant"}', True), (400, b'{"error": "invalid_request"}', True), (200, b'{"error": "bad_refresh_token"}', True), (401, b"", True),
+                                   (503, b"", False), (500, b'{"error": "server_error"}', False), (429, b'{"error": "slow_down"}', False), (400, b'{"error": "temporarily_unavailable"}', False), (200, b"<html>Sign in to this Wi-Fi", False)):
+            self.box.store.set_server(sid, auth={"service": {"token_endpoint": "https://x/token"}, "client": {"id": "c"}, "resource": "r", "token": {"access": "a", "refresh": "r", "until": 1}})
+            with self.subTest((status, body)), mock.patch.object(mcp, "fetch", lambda *a, **k: (status, {}, body)):
+                with self.assertRaises(mcp.Wrong) as e:
+                    self.servers._refresh(sid, "a")
+                self.assertEqual((isinstance(e.exception, mcp.SignIn), "token" not in self.servers.get(sid)["auth"]), (over, over))
+
+    def test_long_descriptions(self):
+        sid = self.online()
+        self.box.store.set_server(sid, tools=[{"name": "big", "about": "x" * 20000, "input": {"type": "object", "description": "y" * 300000}, "reads": True}])
+        self.servers.use(self.cid, sid, True)
+        self.say("Look", [self.use(action="look", tool="big")], [])
+        self.assertTrue(len(self.claude.last()) < self.settings.max_output_chars + 2000 and "Cut off here" in self.claude.last())
+
+    def test_a_run_in_a_new_chat_asks_again(self):
+        sid = self.online()
+        self.servers.use(self.cid, sid, True)
+        self.servers.allow(self.cid, sid, "send")
+        self.assertEqual(json.loads(self.box.chat(self.engine.copy_chat(self.cid, "Task"))["servers"]), {sid: []})
+
+    def test_no_internet(self):
+        sid = self.online()
+        self.servers.use(self.cid, sid, True)
+        self.engine.edit(self.cid, offline=True)
+        self.say("Add", [self.use(tool="add", arguments={"a": 2, "b": 3})], [])
+        self.assertIn("Desk is online, so it can't be used", self.claude.last())
+
+    def test_many_tools(self):
+        sid = self.online()
+        tools = [{"name": "tool%d" % n, "about": "Does thing %d. And more about it." % n, "input": {"type": "object", "properties": {"x" * 40: {"type": "string", "description": "y" * 100}}}, "reads": True} for n in range(300)]
+        self.box.store.set_server(sid, tools=tools)
+        self.servers.use(self.cid, sid, True)
+        chat = self.box.chat(self.cid)
+        told = self.servers.described(chat)
+        self.assertTrue(told.startswith("Before you use a tool") and "- tool7: Does thing 7." in told and "yyy" not in told)
+        self.assertIn("yyy", self.servers.looked(chat, "desk", "tool7", ""))
+        self.assertEqual(self.servers.looked(chat, "Desk", "", "").count("\n"), 299)
+
+    def test_new_chats(self):
+        sid = self.online(always=True)
+        cid = self.engine.create()
+        self.assertEqual(self.engine.chat_info(self.box.chat(cid))["servers"], [sid])
+        self.assertEqual(self.engine.chat_info(self.box.chat(self.engine.copy_chat(cid, "Task")))["servers"], [sid])
+        self.servers.delete(sid)
+        self.assertEqual(self.servers.of(self.box.chat(cid)), [])
+
+    def test_pasted_settings(self):
+        fake = Fake("new")
+        self.addCleanup(fake.close)
+        ids = self.servers.paste(json.dumps({"mcpServers": {"notes/x": {"url": fake.url, "headers": {"Authorization": "Bearer abc"}}}}))
+        s = self.looked(ids[0])
+        self.assertEqual((s["name"], s["kind"], s["secrets"], len(s["tools"])), ("notes x", "online", {"Authorization": "Bearer abc"}, 3))
+        shown = self.servers.shown()
+        self.assertEqual(shown[0]["names"], ["Authorization"])
+        self.assertNotIn("abc", json.dumps(shown))
+        self.servers.save({"secrets": {"Authorization": None, "X-More": "1"}}, ids[0])  # None: stays as it was
+        self.assertEqual(self.servers.get(ids[0])["secrets"], {"Authorization": "Bearer abc", "X-More": "1"})
+        for text in ("nothing", "{}", '{"mcpServers": {"a": {}}}', "[]"):
+            with self.assertRaises(SandboxError, msg=text):
+                self.servers.paste(text)
+        for given in ({"name": "a/b", "address": fake.url}, {"name": "Notes X", "address": fake.url}, {"name": "b", "kind": "local", "address": "x 'y"}, {"name": "b", "address": fake.url, "secrets": {"a b": "1"}}, {"name": "b", "address": fake.url, "secrets": {"a": "1\r\nb: 2"}}):
+            with self.assertRaises(SandboxError, msg=given):
+                self.servers.save(given)
+
+    def test_signing_in(self):
+        sid = self.online("sign-in")
+        s = self.servers.shown()[0]
+        self.assertEqual((s["sign_in"], s["signed_in"], s["tools"], s["problem"]), (True, False, [], ""))
+
+        def go():
+            try:
+                mcp.web.open(self.servers.sign_in(sid))
+            except urllib.error.HTTPError as e:
+                return e.headers["Location"].partition("?")[2]
+        self.fake.issuer = "https://evil.example"
+        with self.assertRaisesRegex(SandboxError, "another sign-in service"):
+            self.servers.signed_in(go())
+        self.fake.issuer = ""
+        query = go()
+        away = go()
+        self.servers.save({"address": self.fake.url + "/other"}, sid)  # changed while the sign-in was open
+        with self.assertRaisesRegex(SandboxError, "isn't open any more"):
+            self.servers.signed_in(away)
+        self.servers.save({"address": self.fake.url}, sid)
+        self.looked(sid)
+        query = go()
+        self.assertEqual(self.servers.signed_in(query), "Desk")
+        with self.assertRaisesRegex(SandboxError, "isn't open any more"):
+            self.servers.signed_in(query)
+        self.looked(sid)
+        s = self.servers.shown()[0]
+        self.assertEqual((s["sign_in"], s["signed_in"], len(s["tools"])), (False, True, 3))
+        self.assertNotIn("token1", json.dumps(self.engine.chats(), default=str))
+        auth = self.servers.get(sid)["auth"]  # it runs out, and is renewed by itself
+        self.box.store.set_server(sid, auth=dict(auth, token=dict(auth["token"], until=time.time() - 5)))
+        self.servers.use(self.cid, sid, True)
+        self.say("Add", [self.use(tool="add", arguments={"a": 2, "b": 3})], [])
+        self.assertIn("The sum is 5", self.claude.last())
+        self.assertEqual(self.servers.get(sid)["auth"]["token"]["access"], "token2")
+        auth = self.servers.get(sid)["auth"]  # a short failure of the sign-in service doesn't sign you out
+        self.box.store.set_server(sid, auth=dict(auth, token=dict(auth["token"], until=time.time() - 5)))
+        with mock.patch.object(mcp, "fetch", lambda *a, **k: (503, {}, b"")):
+            self.say("Add", [self.use(tool="add", arguments={"a": 2, "b": 3})], [])
+        self.assertEqual(self.servers.get(sid)["auth"]["token"]["access"], "token2")
+        self.box.store.set_server(sid, auth=auth)
+        self.fake.tokens = set()  # it doesn't take this one any more: renewed once
+        self.say("Add", [self.use(tool="add", arguments={"a": 2, "b": 4})], [])
+        self.assertIn("The sum is 6", self.claude.last())
+        self.fake.tokens, self.fake.n = set(), 50  # taken back there
+        self.say("Add", [self.use(tool="add", arguments={"a": 2, "b": 3})], [])
+        self.assertIn("You have to sign in first", self.claude.last())
+        self.assertTrue(self.servers.shown()[0]["sign_in"])
+        self.servers.sign_out(sid)
+        self.assertNotIn("token", self.servers.get(sid)["auth"])
+
+
+@unittest.skipUnless(os.environ.get("QUBANE_TESTS"), "set QUBANE_TESTS=1 to run these")
+class Real(WithServers):
+    box_class = Sandbox
+
+    def start_engine(self, **changes):
+        with open("/etc/qubane.json") as f:
+            self.data = json.load(f)["data"]
+        super().start_engine(workspace_mb=64, temp_mb=48, archive_mb=32, changes_mb=48, min_free_gb=1)
+        self.addCleanup(lambda: [self.box.delete(c["id"], keep_archive=False) for c in self.box.store.chats() if not c["parent"]])
+        self.addCleanup(lambda: [self.box.store.delete_server(s["id"]) for s in self.box.store.servers()])
+
+    def test_a_program_in_the_container(self):
+        with open(HERE, "rb") as f:
+            self.box.write_file(self.cid, "/workspace/server.py", f.read())
+        sid = self.servers.save({"name": "Desk", "kind": "local", "address": "python3 /workspace/server.py old", "secrets": {"MY_KEY": "k'1 \"x"}})
+        self.assertIn("can't open file", self.looked(sid)["problem"])  # looked at in a container without this file
+        self.servers.use(self.cid, sid, True)
+        self.assertIn("aren't known yet", self.servers.described(self.box.chat(self.cid)))
+        self.claude.script[:] = [[self.use(action="look", tool="")], [self.use(tool="where")], []]
+        self.run_.send("Where")
+        self.wait("waiting", 60)  # Claude could have changed this program, so what it says of itself isn't believed
+        self.assertEqual(self.servers.get(sid)["tools"], [])  # nor told to other chats
+        self.run_.permit(self.box.store.items(self.cid)[-1]["id"], "chat")
+        self.wait()
+        self.assertIn("- where: Tells where it runs.", str(self.body(-2)["messages"][-1]))
+        got = json.loads(self.items("tool")[-1]["output"])
+        self.assertEqual((got["folder"], got["files"], got["secret"]), ("/workspace", ["server.py"], "[key]"))  # it got the key as it is, or that wouldn't be hidden
+        self.assertIn("server.py old", self.box.run(self.cid, "ps ax")["output"])
+        self.engine.edit(self.cid, offline=True)  # a program goes on, without the internet
+        self.say("Where", [self.use(tool="where")], [])
+        self.assertEqual(json.loads(self.items("tool")[-1]["output"])["nets"], ["lo"])
+        self.box.stop(self.cid)
+        self.say("Where", [self.use(tool="where")], [])  # started again with the container
+        self.assertEqual(json.loads(self.items("tool")[-1]["output"])["folder"], "/workspace")
+        self.servers.use(self.cid, sid, False)
+        self.assertNotIn("server.py old", self.box.run(self.cid, "ps ax")["output"])
+        sid = self.servers.save({"name": "Quick", "kind": "local", "address": "sh -c 'echo no key >&2; exit 3'"})
+        self.assertIn("no key", self.looked(sid)["problem"])
+
+
+if __name__ == "__main__":
+    unittest.main()

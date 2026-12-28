@@ -1,0 +1,8 @@
+# The scripts run in Linux, also when this was cloned on Windows.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.woff2 binary
+*.ttf binary
+*.pfb binary
+*.bcmap binary

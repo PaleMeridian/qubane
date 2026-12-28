@@ -1,0 +1,569 @@
+#!/usr/bin/python3 -I
+"""The only part of Qubane that runs as root: disks, mounts, archives and the network block.
+
+Installed as /usr/local/libexec/qubane-helper, owned by root. It only works inside the data folder
+named in /etc/qubane.json and in /run/qubane, and only accepts the commands at the bottom of this file.
+"""
+
+import ctypes
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import resource
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+
+CONF = "/etc/qubane.json"
+NET = "/run/netns/qubane"  # in Qubane's own WSL distro, Docker has a network of its own, and the firewall belongs in there
+RUN = "/run/qubane"  # shared folders are mounted here, where only root can change anything
+LOCKS = "/run/qubane-locks"
+BRIDGE = "qubane0"
+BUSY = 16  # exit code when something is still in use
+PRIVATE = ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+           "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4")
+DISKS = {"workspace": (("files", 0o755), ("home", 0o755)), "temp": (("files", 0o1777),), "archive": (("files", 0o755),), "changes": ()}
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+
+
+class Problem(Exception):
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.code = code
+
+
+def call(*cmd, stdin=None):
+    r = subprocess.run(cmd, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=ENV)
+    if r.returncode:
+        raise Problem("%s: %s" % (cmd[0], r.stdout.strip() or "exit code %d" % r.returncode))
+    return r.stdout
+
+
+def mounts():
+    """Every mounted path, oldest first."""
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+        return [re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), line.split(" ")[4]) for line in f]
+
+
+def mounted(path):
+    return path in mounts()
+
+
+def open_folder(path):
+    """Open a folder without following any link on the way, whatever a chat with access to a part of the path does
+    meanwhile. The result stands for that one folder, even when it is renamed."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    how = (ctypes.c_uint64 * 3)(os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, 0, 0x04 | 0x02)  # no links, no magic links
+    fd = libc.syscall(437, -100, os.fsencode(path), ctypes.byref(how), ctypes.sizeof(how))  # openat2
+    if fd < 0:
+        raise Problem("%s is not a folder, or it moved" % path)
+    return fd
+
+
+def bind(fd, target):
+    """Mount an opened folder. The mount command would look the path up again."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.mount(b"/proc/self/fd/%d" % fd, os.fsencode(target), None, 4096, None):  # MS_BIND
+        raise Problem("mount: " + os.strerror(ctypes.get_errno()))
+
+
+def unmount(path):
+    r = subprocess.run(["umount", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=ENV)
+    if r.returncode:
+        raise Problem("umount: " + r.stdout.strip(), BUSY if re.search(r"(target|device) is busy", r.stdout, re.I) else 1)
+
+
+def stamp(info):
+    """Tells whether something in a layer is still what it was. A folder's time changes with what is in it, so it doesn't count."""
+    return "d%d" % info.st_ino if stat.S_ISDIR(info.st_mode) else "%d:%d:%d:%d" % (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+class Chat:
+    def __init__(self, conf, cid):
+        if not re.fullmatch(r"[a-z0-9]{6,32}", cid):
+            raise Problem("not a chat ID")
+        self.cid, self.uid, self.gid, self.data = cid, conf["uid"], conf["gid"], conf["data"]
+        self.dir = os.path.join(self.data, "chats", cid)
+        if os.path.realpath(self.dir) != self.dir:
+            raise Problem("the chat folder must not be a link")
+        self.run = os.path.join(RUN, cid)
+        self.hub, self.stage, self.records = (os.path.join(self.run, n) for n in ("shared", "stage", "records"))
+
+    def mine(self, path, mode=0o755):
+        os.makedirs(path, exist_ok=True)
+        os.chmod(path, mode)
+        os.chown(path, self.uid, self.gid)
+
+    # -- disks with a fixed size
+
+    def disk(self, which):
+        if which not in DISKS:
+            raise Problem("unknown disk")
+        return os.path.join(self.dir, which + ".img"), os.path.join(self.dir, which)
+
+    def disk_up(self, which, megabytes):
+        image, where = self.disk(which)
+        size = int(megabytes)
+        if not 16 <= size <= 1024 * 1024:
+            raise Problem("disk size out of range")
+        if not mounted(where):
+            self.mine(self.dir)
+            if not os.path.exists(image):
+                new = image + ".new"
+                with open(new, "wb") as f:
+                    os.fchmod(f.fileno(), 0o600)
+                    f.truncate(size * 1024 * 1024)
+                call("mkfs.ext4", "-q", "-F", "-m", "0", new)
+                os.rename(new, image)
+            else:
+                self.grow(image, size * 1024 * 1024)
+            # While it isn't mounted, this folder stays empty: only root can write to it.
+            os.makedirs(where, exist_ok=True)
+            os.chown(where, 0, 0)
+            # discard: space freed in the workspace is given back to the WSL disk
+            call("mount", "-t", "ext4", "-o", "loop,nosuid,nodev,noatime,discard", image, where)
+        if which == "workspace" and os.path.isdir(os.path.join(where, "tmp")):  # /tmp was in here before it got its own disk
+            call("rm", "-rf", "--one-file-system", "--", os.path.join(where, "tmp"))
+        for name, mode in DISKS[which]:  # also after an interrupted start
+            if not os.path.isdir(os.path.join(where, name)):
+                self.mine(os.path.join(where, name), mode)
+
+    def grow(self, image, size):
+        """Enlarge a disk that was made when the setting was lower. When that doesn't work, it's used as it is."""
+        try:
+            info = dict(re.findall(r"^(Block count|Block size): +(\d+)", call("dumpe2fs", "-h", image), re.M))
+            if int(info["Block count"]) * int(info["Block size"]) >= size - 1024 * 1024:
+                return
+            if call("losetup", "-j", image).strip():  # a program with a view of its own on the mounts still has it open. Changing it now would destroy it
+                raise Problem("another program still uses it")
+            r = subprocess.run(["e2fsck", "-f", "-p", image], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=ENV)
+            if r.returncode > 1:
+                raise Problem("the disk needs repair first")
+            if os.path.getsize(image) < size:
+                os.truncate(image, size)
+            call("resize2fs", image)
+        except (Problem, KeyError, OSError) as e:
+            print("%s was not enlarged: %s" % (os.path.basename(image), e), file=sys.stderr)
+
+    def disk_down(self, which):
+        where = self.disk(which)[1]
+        if mounted(where):
+            unmount(where)
+
+    def disk_delete(self, which):
+        image, where = self.disk(which)
+        self.disk_down(which)
+        for path in (image, image + ".new"):
+            if os.path.exists(path):
+                os.remove(path)
+        if os.path.isdir(where):
+            os.rmdir(where)
+
+    def archive_drop(self):
+        """Remove what an interrupted copy left."""
+        call("rm", "-rf", "--one-file-system", "--", os.path.join(self.data, "archive", ".%s.partial" % self.cid))
+
+    def archive_out(self):
+        """Copy the archive to a new folder of its own, <data>/archive/.<chat>.partial. Links stay links, and
+        nothing is ever copied into a folder that already existed, so a planted link can't lead anywhere."""
+        source = os.path.join(self.disk("archive")[1], "files")
+        parent = os.path.join(self.data, "archive")
+        self.mine(parent)
+        target = os.path.join(parent, ".%s.partial" % self.cid)
+        call("rm", "-rf", "--one-file-system", "--", target)
+        os.mkdir(target, 0o700)  # root's own until the copy is safe to open
+        try:
+            call("cp", "-a", "--no-preserve=xattr,context", "--", source + "/.", target)
+            call("chown", "-hR", "%d:%d" % (self.uid, self.gid), "--", target)
+            call("chmod", "-R", "u+rwX,u-s,g-s", "--", target)
+            os.sync()
+        except Problem:
+            call("rm", "-rf", "--one-file-system", "--", target)
+            raise
+
+    # -- shared folders
+
+    def hub_up(self):
+        """The folder the container sees as /shared. What is mounted in it later shows up in the container."""
+        os.makedirs(RUN, exist_ok=True)
+        os.chown(RUN, 0, self.gid)
+        os.chmod(RUN, 0o750)
+        for path in (self.hub, self.stage, self.records):
+            os.makedirs(path, exist_ok=True)
+        for path, kind in ((self.hub, "--make-shared"), (self.stage, None)):
+            if not mounted(path):
+                call("mount", "--bind", path, path)
+                call("mount", "--make-private", path)
+            if kind:
+                call("mount", kind, path)
+
+    def hub_down(self):
+        # The first version of Qubane mounted shared folders inside the chat's own folder.
+        places = self.hub, self.stage, os.path.join(self.dir, "shared"), os.path.join(self.dir, "stage")
+        for path in reversed([m for m in mounts() if m in places or m.startswith(tuple(p + "/" for p in places))]):
+            unmount(path)
+        if [m for m in mounts() if m.startswith(self.run + "/")]:
+            raise Problem("something is still mounted", BUSY)
+        for path in (self.hub, self.stage, self.records):
+            if os.path.isdir(path):  # nothing is mounted any more, so these are empty folders and small notes
+                for name in os.listdir(path):
+                    inner = os.path.join(path, name)
+                    os.rmdir(inner) if os.path.isdir(inner) and not os.path.islink(inner) else os.unlink(inner)
+                os.rmdir(path)
+        if os.path.isdir(self.run):
+            os.rmdir(self.run)
+
+    def slot(self, name):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
+            raise Problem("not a valid folder name")
+        return tuple(os.path.join(p, name) for p in (self.hub, self.stage, self.records))
+
+    def attach(self, name, mode, kind, folder, seen="0"):
+        """seen: the number of the folder as Qubane sees it on the mounted Windows drive, or 0."""
+        hub, stage, record = self.slot(name)
+        if mode not in ("ro", "rw", "review") or kind not in ("linux", "windows", "chat") or kind == "chat" and mode != "ro":
+            raise Problem("unknown folder mode")
+        if not mounted(self.hub) or not mounted(self.stage):
+            raise Problem("the chat is not started")
+        self.detach(name)  # also clears up after an interrupted attach
+        os.mkdir(hub)
+        os.mkdir(stage)
+        try:
+            # Prepared in the stage first: a mount made read-only after it is visible in the container
+            # would stay writable there.
+            if kind == "windows":
+                if not re.match(r"[A-Za-z]:\\", folder) or re.search(r"[,;\n]", folder):
+                    raise Problem("not a Windows path that can be shared")
+                call("mount", "-t", "drvfs", "-o", "%s,uid=%d,gid=%d" % ("rw" if mode == "rw" else "ro", self.uid, self.gid), folder, stage)
+            else:
+                if kind == "chat":  # a folder as another chat sees it, with the changes it made there
+                    if not re.fullmatch(r"[a-z0-9]{6,32}/[A-Za-z0-9][A-Za-z0-9._-]{0,63}", folder):
+                        raise Problem("not a folder of a chat")
+                    source = os.path.join(RUN, *folder.split("/")[:1], "shared", folder.split("/")[1])
+                    if not mounted(source):
+                        raise Problem("the chat doesn't have that folder now")
+                elif not os.path.isabs(folder):
+                    raise Problem("not a folder")
+                else:
+                    source = folder
+                fd = open_folder(source)
+                try:
+                    bind(fd, stage)
+                    call("mount", "--make-private", stage)  # else what is mounted below that folder later would appear here too, and writable
+                finally:
+                    os.close(fd)
+            if mode != "rw":
+                call("mount", "-o", "remount,bind,ro", stage)
+            info = os.stat(stage)  # so Qubane can tell when another folder takes its place
+            with open(record, "w", encoding="utf-8") as f:
+                # Numbers on a Windows drive only help when they are the same whichever way one looks.
+                json.dump([mode, kind, folder, [info.st_dev, info.st_ino] if kind != "windows" else [0, info.st_ino] if seen == str(info.st_ino) else None], f)
+            if mode == "review":
+                self.layer(name, stage, hub)
+            else:
+                call("mount", "--bind", stage, hub)
+        except (Problem, OSError):
+            self.detach(name)
+            raise
+
+    # -- "review changes": the chat gets a layer of its own over the real folder, which stays read-only
+
+    def review(self, name):
+        self.slot(name)  # checks the name
+        where = self.disk("changes")[1]
+        if not mounted(where):
+            raise Problem("the disk for changes is not mounted")
+        return os.path.join(where, name)
+
+    def layer(self, name, real, hub):
+        top = self.review(name)
+        upper, work, base = (os.path.join(top, n) for n in ("upper", "work", "base"))
+        os.makedirs(top, exist_ok=True)
+        if not os.path.isdir(upper):
+            self.mine(upper)
+        os.makedirs(work, exist_ok=True)
+        call("rm", "-rf", "--one-file-system", "--", base)
+        options = "lowerdir=%s,upperdir=%s,workdir=%s,redirect_dir=off,index=off,metacopy=off"
+        try:
+            call("mount", "-t", "overlay", "overlay", "-o", options % (real, upper, work), hub)
+            os.scandir(hub).close()
+            return
+        except (Problem, OSError):  # not every drive can be under a layer: then a copy of the folder goes there
+            if mounted(hub):
+                unmount(hub)
+        os.mkdir(base)
+        try:
+            call("cp", "-r", "--preserve=mode,timestamps,links", "--", real + "/.", base)
+            call("chown", "-hR", "%d:%d" % (self.uid, self.gid), "--", base)
+            call("mount", "-t", "overlay", "overlay", "-o", options % (base, upper, work), hub)
+        except Problem:  # such as a folder that is too large: the other folders need that space
+            call("rm", "-rf", "--one-file-system", "--", base)
+            raise
+
+    def review_list(self, name, most="0"):
+        """What the chat changed, one JSON line each. With a limit in MB, each file's content follows its line."""
+        top, room, count, told = os.path.join(self.review(name), "upper"), int(most) * 1024 * 1024, 0, 0
+        out = sys.stdout.buffer
+
+        def tell(path, kind, **more):
+            nonlocal told
+            line = json.dumps(dict(more, path=path, kind=kind)).encode() + b"\n"
+            told += len(line)
+            out.write(line)
+        if not os.path.isdir(top):
+            return
+        for folder, dirs, files, fd in os.fwalk(os.fsencode(top), follow_symlinks=False):
+            here = os.fsdecode(os.path.relpath(folder, os.fsencode(top)))
+            here = "" if here == "." else here + "/"
+            for name_ in sorted(dirs + files):
+                count += 1
+                if count > 20000 or told > 20 << 20:  # whoever asked keeps all of it in memory
+                    return tell("", "more")
+                path = here + os.fsdecode(name_)
+                if len(os.fsencode(path)) > 4096:  # no program can open it with a path like this
+                    dirs.clear()
+                    tell("", "more")
+                    break
+                try:
+                    info = os.stat(name_, dir_fd=fd, follow_symlinks=False)
+                    mark = stamp(info)
+                    if stat.S_ISCHR(info.st_mode) and info.st_rdev == 0:
+                        tell(path, "gone", stamp=mark)
+                    elif stat.S_ISLNK(info.st_mode):
+                        tell(path, "link", to=os.fsdecode(os.readlink(name_, dir_fd=fd)), stamp=mark)
+                    elif stat.S_ISDIR(info.st_mode):
+                        inner = os.open(name_, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                        try:
+                            opaque = os.getxattr("/proc/self/fd/%d" % inner, "trusted.overlay.opaque") == b"y"
+                        except OSError:
+                            opaque = False
+                        finally:
+                            os.close(inner)
+                        tell(path, "folder", fresh=opaque, stamp=mark)
+                    elif stat.S_ISREG(info.st_mode):
+                        size = info.st_size
+                        if not room:
+                            tell(path, "file", size=size, mode=info.st_mode & 0o777, stamp=mark)
+                            continue
+                        f = os.open(name_, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                        with open(f, "rb") as f:
+                            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                                continue
+                            mark, size = stamp(os.fstat(f.fileno())), os.fstat(f.fileno()).st_size  # from before it's read: what is written after that counts as newer
+                            if size > room:
+                                tell(path, "file", size=size, mode=info.st_mode & 0o777, left_out=True, stamp=mark)
+                                continue
+                            data = f.read(size)
+                        room -= len(data)
+                        tell(path, "file", size=len(data), mode=info.st_mode & 0o777, content=True, stamp=mark)
+                        out.write(data)
+                    else:
+                        tell(path, "other", stamp=mark)
+                except FileNotFoundError:
+                    continue  # it went away just now
+        out.flush()
+
+    def review_drop(self, name):
+        """Take changes back, so the chat sees the real files there again. A JSON list comes in: paths, where "" is everything,
+        or {"path", "seen"}. seen has the stamp of each thing the user saw there: what changed since then, or is new, stays."""
+        hub, top = self.slot(name)[0], os.path.join(self.review(name), "upper")
+        if mounted(hub):
+            raise Problem("the folder is in use", BUSY)
+        paths = json.load(sys.stdin)
+        if "" in paths:
+            call("rm", "-rf", "--one-file-system", "--", top)
+            return self.mine(top)
+        for path in paths:
+            path, seen = (path["path"], path["seen"]) if isinstance(path, dict) else (path, None)
+            parts = path.split("/")
+            if not all(p and p not in (".", "..") and "\0" not in p for p in parts):
+                raise Problem("not a path")
+            fds = [os.open(top, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)]
+            try:
+                for part in parts[:-1]:
+                    fds.append(os.open(os.fsencode(part), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1]))
+                last = os.fsencode(parts[-1])
+                if seen is not None:
+                    if not self.take(fds[-1], last, path, seen):
+                        continue
+                elif stat.S_ISDIR(os.stat(last, dir_fd=fds[-1], follow_symlinks=False).st_mode):
+                    shutil.rmtree(last, dir_fd=fds[-1])
+                else:
+                    os.unlink(last, dir_fd=fds[-1])
+                for n in range(len(parts) - 1, 0, -1):  # folders that are empty now
+                    try:
+                        os.getxattr("/proc/self/fd/%d" % fds[n], "trusted.overlay.opaque")
+                        break
+                    except OSError:
+                        os.rmdir(os.fsencode(parts[n - 1]), dir_fd=fds[n - 1])
+            except OSError:
+                pass  # it's gone already, or its folder isn't empty
+            finally:
+                for fd in fds:
+                    os.close(fd)
+
+    def take(self, fd, name, path, seen):
+        """Remove this from the layer, as far as it is what the user saw. Returns whether it's gone."""
+        if len(path) > 4096:  # such paths aren't listed, and in folders thousands of levels deep they'd fill the memory
+            return False
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        known = seen.get(path) == stamp(info)
+        if not stat.S_ISDIR(info.st_mode):
+            if known:
+                os.unlink(name, dir_fd=fd)
+            return known
+        inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        try:
+            for one in os.listdir(inner):
+                self.take(inner, os.fsencode(one), path + "/" + one, seen)
+            if not known:
+                return False
+            if os.listdir(inner):  # newer things are in it, so it stays, but no longer hides what the real folder has
+                try:
+                    os.removexattr("/proc/self/fd/%d" % inner, "trusted.overlay.opaque")
+                except OSError:
+                    pass
+                return False
+        finally:
+            os.close(inner)
+        os.rmdir(name, dir_fd=fd)
+        return True
+
+    def review_forget(self, name):
+        hub, top = self.slot(name)[0], self.review(name)
+        if mounted(hub):
+            raise Problem("the folder is in use", BUSY)
+        call("rm", "-rf", "--one-file-system", "--", top)
+
+    def detach(self, name):
+        hub, stage, record = self.slot(name)
+        for path in (hub, stage):
+            while mounted(path):
+                unmount(path)
+            if os.path.isdir(path):
+                os.rmdir(path)
+        if os.path.exists(record):
+            os.remove(record)
+
+    def purge(self):
+        self.hub_down()
+        for path in reversed([m for m in mounts() if m.startswith(self.dir + "/")]):
+            unmount(path)
+        if [m for m in mounts() if m.startswith(self.dir + "/")]:
+            raise Problem("something is still mounted, so nothing was deleted", BUSY)
+        if os.path.isdir(self.dir):
+            call("rm", "-rf", "--one-file-system", "--", self.dir)
+
+
+# ---------------------------------------------------------------- the network block
+
+def network_up(extra):
+    """Containers may reach the internet, but not this machine, other containers or any private address."""
+    # Traffic between two containers on one network only passes the firewall with this switched on.
+    switch = "/proc/sys/net/bridge/bridge-nf-call-iptables"
+    if not os.path.exists(switch):
+        subprocess.run(["modprobe", "br_netfilter"], env=ENV, stderr=subprocess.DEVNULL)
+    try:
+        with open(switch, "r+") as f:
+            if f.read().strip() != "1":
+                f.seek(0)
+                f.write("1")
+    except OSError as e:
+        raise Problem("the firewall can't see traffic between containers (br_netfilter): %s" % e)
+    nets = ipaddress.collapse_addresses(ipaddress.IPv4Network(n, strict=False) for n in PRIVATE + tuple(extra))
+    # "direction reply": only answers to connections made from this machine, such as an opened port, get through.
+    rules = """
+table inet qubane {}
+delete table inet qubane
+table inet qubane {
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    iifname != "%(b)s" return
+    ct direction reply accept
+    ct status dnat %(v)s
+    meta nfproto ipv6 %(v)s
+    ip daddr { %(p)s } %(v)s
+  }
+  chain input {
+    type filter hook input priority -10; policy accept;
+    iifname != "%(b)s" return
+    ct direction reply accept
+    %(v)s
+  }
+}
+"""
+    nets, problem = ", ".join(map(str, nets)), None
+    for verdict in ("reject with icmpx admin-prohibited", "drop"):  # refusing at once is nicer than a long wait
+        try:
+            call("nft", "-f", "-", stdin=rules % {"b": BRIDGE, "p": nets, "v": verdict})
+            return
+        except FileNotFoundError:
+            raise Problem("nft is missing. Install it with: sudo apt install nftables")
+        except Problem as e:
+            problem = e
+    raise problem
+
+
+def network_down():
+    try:
+        subprocess.run(["nft", "delete", "table", "inet", "qubane"], env=ENV, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        pass
+
+
+CHAT_COMMANDS = {
+    "disk-up": (Chat.disk_up, 2), "disk-down": (Chat.disk_down, 1), "disk-delete": (Chat.disk_delete, 1),
+    "archive-out": (Chat.archive_out, 0), "archive-drop": (Chat.archive_drop, 0), "hub-up": (Chat.hub_up, 0), "hub-down": (Chat.hub_down, 0),
+    "review-list": (Chat.review_list, 2), "review-drop": (Chat.review_drop, 1), "review-forget": (Chat.review_forget, 1), "attach": (Chat.attach, 5), "detach": (Chat.detach, 1), "purge": (Chat.purge, 0)}
+
+
+def too_long(*_):
+    raise Problem("took too long, for example because a Windows drive or a network didn't answer")
+
+
+def main(args):
+    if args[:1] in (["network-up"], ["network-down"]) and os.path.exists(NET):
+        if args[0] == "network-up":  # seen from in there, this machine is just another address on the internet
+            args = args + re.findall(r"\binet (\d+\.\d+\.\d+\.\d+)", call("ip", "-4", "-o", "address"))
+        with open(NET) as f:
+            os.setns(f.fileno(), os.CLONE_NEWNET)
+    # Its own time limit: whoever asked can give up on sudo, but can't stop this program.
+    signal.signal(signal.SIGALRM, too_long)
+    for most in 65536, resource.getrlimit(resource.RLIMIT_NOFILE)[1]:  # one open folder for each level, and a chat may make thousands
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (most, most))
+            break
+        except ValueError:  # root may do it, but not everywhere
+            pass
+    sys.setrecursionlimit(20000)
+    signal.alarm(3500 if args[:1] in (["archive-out"], ["purge"]) or "review" in args else 150)
+    if args[:1] == ["network-up"]:
+        return network_up(args[1:])
+    if args == ["network-down"]:
+        return network_down()
+    if len(args) < 2 or args[0] not in CHAT_COMMANDS or len(args) - 2 != CHAT_COMMANDS[args[0]][1]:
+        raise Problem("unknown command")
+    with open(CONF, encoding="utf-8") as f:
+        conf = json.load(f)
+    chat = Chat(conf, args[1])
+    # One at a time for each chat, whoever asks: a disk that is mounted twice at once gets damaged.
+    os.makedirs(LOCKS, mode=0o700, exist_ok=True)
+    with open(os.path.join(LOCKS, chat.cid), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        CHAT_COMMANDS[args[0]][0](chat, *args[2:])
+
+
+if __name__ == "__main__":
+    os.umask(0o022)
+    try:
+        main(sys.argv[1:])
+    except Problem as e:
+        print(e, file=sys.stderr)
+        sys.exit(e.code)
+    except (OSError, ValueError) as e:
+        print("%s: %s" % (type(e).__name__, e), file=sys.stderr)
+        sys.exit(1)

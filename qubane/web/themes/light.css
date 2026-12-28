@@ -1,0 +1,9 @@
+/* Light */
+:root {
+  color-scheme: light;
+  --bg: #ffffff; --panel: #f6f7f9; --raised: #ffffff; --line: #e3e6ea; --text: #1b222b; --soft: #626b77; --hover: #e9edf1;
+  --accent: #24466f; --on-accent: #ffffff; --write: #aa4a12; --write-bg: #fbeee4; --bad: #b3261e; --good: #2c6e49;
+  --code: #f6f7f9; --code-text: #1b222b; --mine: #e9eff6; --added: #dcefe2; --removed: #f8dfde;
+  --font: "Instrument Sans", system-ui, sans-serif; --mono: "Cascadia Code", "Cascadia Mono", Consolas, ui-monospace, monospace;
+  --size: 15px; --leading: 1.65; --radius: 10px; --gap: 18px; --measure: 626px;
+}
