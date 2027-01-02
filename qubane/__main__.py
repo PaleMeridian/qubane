@@ -1,7 +1,6 @@
 """The command line."""
 
 import argparse
-import contextlib
 import errno
 import fcntl
 import logging
@@ -126,14 +125,6 @@ def with_icon(box, show, anyway):
     return web(box, show)
 
 
-def tell_windows(text):
-    """Show a message in Windows."""
-    say = "Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.MessageBox]::Show($env:QUBANE_SAYS, 'Qubane') | Out-Null"
-    for program in ("powershell.exe", "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"):
-        with contextlib.suppress(OSError):
-            return subprocess.run([program, "-NoProfile", "-Command", say], env=dict(os.environ, QUBANE_SAYS=text, WSLENV="QUBANE_SAYS"), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
 def parser():
     p = argparse.ArgumentParser(prog="qubane", description="One disposable container per chat, with only the folders you share.")
     p.add_argument("--version", action="version", version="Qubane " + VERSION)
@@ -219,6 +210,8 @@ def main():
                 print("\nStopped: it ran longer than %d seconds." % settings.command_timeout)
             elif result["container_stopped"]:
                 print("\nThe container was stopped while this ran.")
+            if result["out_of_memory"]:
+                print("\n" + result["out_of_memory"])
             return result["exit_code"]
         if args.cmd == "shell":
             started(box, cid)
@@ -291,8 +284,6 @@ if __name__ == "__main__":
             desktop.tray.say(type="failed", why=str(e))
         elif sys.argv[1:3] == ["tray", "--anyway"]:  # from the menu, without a terminal
             desktop.tell("Qubane could not start", str(e), "")
-        elif sys.argv[1:2] == ["web"] and os.path.exists("/usr/local/bin/qubane-update"):  # its window may be gone at once
-            tell_windows("Qubane could not start.\n\n%s" % e)
         sys.exit(1)
     except (KeyboardInterrupt, EOFError):
         sys.exit(130)

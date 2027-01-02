@@ -37,10 +37,16 @@ $stopTray = {   # ends the program with the icon next to the clock, and Qubane w
     for ($n = 0; $n -lt 60 -and (Get-Tray); $n++) { Start-Sleep -Milliseconds 500 }
     Get-Tray | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
+function Get-Proxy($address) {   # curl doesn't look at the proxy in the settings of Windows. Nothing, when there is none for this address
+    if ($env:HTTPS_PROXY -or $env:ALL_PROXY) { return }   # curl knows these
+    try { $proxy = [Net.WebRequest]::GetSystemWebProxy().GetProxy([uri]$address) } catch { return }
+    if ($proxy -and $proxy.AbsoluteUri -ne ([uri]$address).AbsoluteUri) { '--proxy', $proxy.AbsoluteUri, '--proxy-anyauth', '--proxy-user', ':' }   # with your Windows account, if it asks
+}
 function Get-Part($name) {
     $to = Join-Path $home_ $name
     if ($from) { Copy-Item (Join-Path $from $name) $to -Force; return $to }
-    $r = Run 'curl.exe' @('--fail', '--location', '--silent', '--show-error', '--retry', '3', '--output', $to, "https://github.com/$repo/releases/latest/download/$name")
+    $address = "https://github.com/$repo/releases/latest/download/$name"
+    $r = Run 'curl.exe' (@('--fail', '--location', '--silent', '--show-error', '--retry', '3', '--output', $to) + @(Get-Proxy $address) + $address)
     if ($r.Code) { Stop-Here "$name could not be downloaded. $($r.Text)" }
     $to
 }
@@ -77,8 +83,7 @@ $known = (Run $wsl @('--list', '--quiet')).Answer -split "`r?`n" | ForEach-Objec
 if ($known -contains 'Qubane') {
     $doing = 'updated'
     $r = Run $wsl @('-d', 'Qubane', '--cd', '/', '--exec', 'sh', '-c', '[ -x /usr/local/bin/qubane-update ] || exit 76; [ ! -e ~/qubane/locks/web ] || flock -n -E 75 ~/qubane/locks/web true')
-    if ($r.Code -eq 75 -and (Test-Path (Join-Path $home_ 'tray.ps1'))) { Stop-Here 'Qubane is running. Right-click its icon next to the clock, choose Quit, then run this again.' }
-    if ($r.Code -eq 75) { Stop-Here 'Qubane is running. Close its window (it is minimized in the taskbar), then run this again.' }   # a version from before the icon
+    if ($r.Code -eq 75) { Stop-Here 'Qubane is running. Right-click its icon next to the clock, choose Quit, then run this again.' }
     if ($r.Code -eq 76) { Stop-Here 'An earlier installation was interrupted. Remove what it left with this command, then run this again: wsl --unregister Qubane' }
     if ($r.Code) { Stop-Here "Qubane's Linux doesn't start.`n`n$($r.Text)" }
     & $stopTray   # its icon can still be there when Qubane isn't running

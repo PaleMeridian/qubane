@@ -1,4 +1,4 @@
-"""A real browser (Camoucat, a Firefox) that Claude uses, and that you can watch and take over.
+"""A real browser (Camoucat, a Firefox) that the model uses, and that you can watch and take over.
 
 It runs in a container of its own beside the chat's, with the same limits and the same network (so with the block of your
 home network, and with web apps in the chat's container at localhost), but without your folders or the workspace.
@@ -25,14 +25,14 @@ log = logging.getLogger("qubane")
 WIDTH, HEIGHT = 1280, 800
 NARROWEST = 800             # in a narrower panel the page is shown smaller instead, or many sites would switch to their phone version
 WIDEST, HIGHEST = 2400, 1300  # it has to fit on the monitor that the browser says it has
-LONGEST_WAIT = 600          # how long an action of Claude waits while you have control, before Claude is told
+LONGEST_WAIT = 600          # how long an action of the model waits while you have control, before the model is told
 MOST_DOWNLOAD = 200 << 20
 # Where a download goes: never over an earlier one. /workspace can be read-only for a subagent.
 FREE_NAME = """for d in /workspace/downloads /tmp/downloads; do mkdir -p "$d" 2>/dev/null && [ -w "$d" ] && break; done
 p="$d/$1$2"; n=2; while [ -e "$p" ] || [ -L "$p" ]; do p="$d/$1 ($n)$2"; n=$((n+1)); done; echo "$p" """
 MOST_MESSAGE = 64 << 20
 MOST_TABS = 30
-SHORT = 4000                # how much of what changed Claude is told
+SHORT = 4000                # how much of what changed the model is told
 # Camoucat's launcher makes up a believable PC. Its window size is left out, or the browser would stay at that size for ever.
 START = r"""
 import json, os, sys, warnings
@@ -54,7 +54,7 @@ os.dup2(1, 4)
 nothing = os.open("/dev/null", os.O_RDWR)
 os.dup2(nothing, 0)
 os.dup2(nothing, 1)
-os.dup2(nothing, 2) if len(sys.argv) < 2 else None
+os.dup2(nothing, 2)
 os.execve(start["executable_path"], [start["executable_path"], *start["args"], "-no-remote", "-headless", "-profile", "/tmp/profile", "-juggler-pipe", "-silent"], {k: str(v) for k, v in start["env"].items()})
 """
 
@@ -207,11 +207,20 @@ BUTTONS = {"left": (0, 1), "right": (2, 2), "middle": (1, 4)}  # its number, and
 
 
 class Trouble(SandboxError):
-    """Something in the browser didn't work. The text is for Claude or the user."""
+    """Something in the browser didn't work. The text is for the model or the user."""
 
 
 class Taken(Exception):
     """The user took control in the middle of an action."""
+
+
+class Stopped(Exception):
+    """The user pressed stop while the model's action waited for the browser."""
+
+
+class Stuck(Trouble):
+    def __init__(self):
+        super().__init__("The page doesn't react. A script in it may be running without end, also one of yours. Close its tab with the action close, and then open the page again.")
 
 
 class Gone(Trouble):
@@ -225,8 +234,8 @@ class Tab:
         self.main, self.frames, self.worlds = None, {}, {}  # its frames with their addresses, and Qubane's world in each
         self.loading, self.requests, self.dialog, self.chooser = False, {}, None, None
         self.refs, self.console, self.size, self.ended = {}, [], None, {}  # ended: how the pages that were asked for came out
-        self.held, self.scripted = 0, False  # scripted: Claude ran a script in this page, which can go on after you took control
-        self.seen, self.pictured = None, None  # the page's text as Claude knows it, and the size of its last picture
+        self.held, self.scripted = 0, False  # scripted: the model ran a script in this page, which can go on after you took control
+        self.seen, self.pictured = None, None  # the page's text as the model knows it, and the size of its last picture
 
 
 class Browser:
@@ -240,17 +249,19 @@ class Browser:
         self.proc = subprocess.Popen(
             ["docker", "run", "-i", "--rm", "--pull", "never", "--name", self.name, "--label", "qubane.browser=" + cid, "--network", "container:" + box.container(where), "--log-driver", "none", "--init",
              "--user", "%d:%d" % (box.uid, box.gid), "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--security-opt", "seccomp=" + SECCOMP, "--read-only",
-             "--tmpfs", "/tmp:size=1g,mode=1777", "--shm-size", "512m", "--memory", memory, "--memory-swap", memory, "--cpus", str(min(box.settings.cpus, 4, os.cpu_count() or 1)), "--pids-limit", "1024",
+             "--tmpfs", "/tmp:size=1g,mode=1777", "--shm-size", "512m", "--memory", memory, "--memory-swap", memory, "--cpus", "%g" % box.limits(cid)[1], "--pids-limit", "1024",
              "--env", "HOME=/tmp/home", "--env", "TZ=" + time_zone(), "--workdir", "/tmp", box.settings.browser_image, "/opt/launcher/bin/python", "-c", START],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.numbers, self.writing, self.answers = itertools.count(1), threading.Lock(), {}
         self.tabs, self.active, self.next_ref = [], None, 1
-        self.size, self.view, self.fixed = (WIDTH, HEIGHT), None, False  # view: the panel you watch it in. fixed: Claude chose the size
-        self.human, self.blocked, self.pressed = False, False, None  # who has control; whether Claude is waiting for it
+        self.size, self.view, self.fixed = (WIDTH, HEIGHT), None, False  # view: the panel you watch it in. fixed: the model chose the size
+        self.human, self.blocked, self.pressed = False, False, None  # who has control; whether the model is waiting for it
+        self.hands, self.down = threading.RLock(), {}  # hands: held while something you did is passed on. down: the keys and the mouse button that you hold
         self.changed, self.version, self.back = threading.Condition(), 0, threading.Event()
         self.viewers, self.frame, self.frames, self.casting, self.film = 0, None, 0, None, threading.RLock()
         self.downloads, self.messages, self.closed, self.stderr = {}, [], False, []
-        self.asking, self.sent = None, 0  # sent: how much of Claude's got through
+        self.asking, self.sent = None, 0  # sent: how much of the model's got through
+        self.own = threading.local()  # own.cancel: set when the user stops the model's action, which this thread does
         self.back.set()
         threading.Thread(target=self._read, daemon=True).start()
         errors = threading.Thread(target=lambda: self.stderr.extend(self.proc.stderr.read(4000).decode("utf-8", "replace").splitlines()[-5:]) or self.proc.stderr.read(), daemon=True)
@@ -308,6 +319,10 @@ class Browser:
             except (OSError, ValueError):
                 raise Gone
 
+    def check_stop(self):
+        if (cancel := getattr(self.own, "cancel", None)) is not None and cancel.is_set():
+            raise Stopped
+
     def call(self, method, params=None, tab=None, agent=False, timeout=30, dialog=False):
         """Send, and wait for the answer. dialog: something that opens one may never get an answer, so don't wait then."""
         n, answer = next(self.numbers), queue.Queue()
@@ -319,13 +334,14 @@ class Browser:
                 if self.closed:
                     raise Gone
                 try:
-                    result = answer.get(timeout=max(0.01, min(0.1 if dialog else timeout, end - time.time())))
+                    result = answer.get(timeout=max(0.01, min(0.1 if dialog else 0.3, end - time.time())))
                     break
                 except queue.Empty:
                     if dialog and tab.dialog:
                         return None
+                    self.check_stop()
                     if time.time() >= end:
-                        raise Trouble("The page doesn't react." if tab and not tab.dialog else "The page waits for an answer to its dialog." if tab else "The browser doesn't answer.")
+                        raise Stuck if tab and not tab.dialog else Trouble("The page waits for an answer to its dialog." if tab else "The browser doesn't answer.")
         finally:
             self.answers.pop(n, None)
         if result is None:
@@ -532,7 +548,7 @@ class Browser:
             self.post("Page.setViewportSize", {"viewportSize": {"width": tab.size[0], "height": tab.size[1]}}, tab)
 
     def fit(self, view=None, fixed=None):
-        """view: how large the panel is that you watch it in. The browser fills it, unless Claude chose a size."""
+        """view: how large the panel is that you watch it in. The browser fills it, unless the model chose a size."""
         with self.film:
             self.view = view or self.view
             self.fixed = bool(fixed) if fixed is not None or view is None else self.fixed
@@ -615,6 +631,7 @@ class Browser:
             world = tab.worlds.get(frame or tab.main, {}).get("qubane")
             if world:
                 return world
+            self.check_stop()
             time.sleep(0.02)
         raise Trouble("The page is being loaded. Try again in a moment.")
 
@@ -635,6 +652,15 @@ class Browser:
         r = self.call("Runtime.callFunction", {"executionContextId": thing[1], "functionDeclaration": "(...a) => (%s)(...a)" % code,
                                                "args": [{"objectId": thing[2]}] + [{"objectId": a[2]} if isinstance(a, tuple) else {"value": a} for a in args], "returnByValue": value}, tab, agent, dialog=True)
         return self._result(r or {}, "That didn't work on this element", value)
+
+    def reacts(self, tab):
+        """Raises Stuck when the page hangs."""
+        try:
+            self.evaluate(tab, "1", timeout=5)
+        except Stuck:
+            raise
+        except Trouble:
+            pass  # it's being loaded, for example
 
     def element(self, tab, ref):
         frame, thing = tab.refs.get(ref) or (None, None), None
@@ -659,7 +685,9 @@ class Browser:
                 self.next_ref = r["next"]
             except Gone:
                 raise
-            except (Trouble, TypeError):
+            except (Trouble, TypeError) as e:
+                if frame == tab.main and isinstance(e, Stuck):
+                    raise
                 continue  # it is just being replaced
             refs.update(dict.fromkeys(r["refs"], (frame, world)))
             if frame == tab.main:
@@ -692,7 +720,7 @@ class Browser:
         return "\n".join(filter(None, head)) + "\n\n" + text[start:end] + more
 
     def news(self, tab, most=6000):
-        """What an action changed. The page itself when Claude doesn't know it yet, or when little of it is left."""
+        """What an action changed. The page itself when the model doesn't know it yet, or when little of it is left."""
         before = tab.seen
         page = before and not tab.dialog and self.text(tab)
         if not page or tab.seen is not before:  # another one took its place meanwhile
@@ -716,7 +744,7 @@ class Browser:
 
     def open(self, tab, url, agent=False):
         """Go to an address. Gives what went wrong, or None. A download isn't wrong, though the page stays as it was."""
-        before = set(self.downloads)
+        before, look = set(self.downloads), time.time() + 10
         n = self.call("Page.navigate", {"frameId": tab.main, "url": url}, tab, agent, timeout=60).get("navigationId")
         end = time.time() + 60
         while n and n not in tab.ended:
@@ -728,6 +756,10 @@ class Browser:
                 raise Taken
             if set(self.downloads) - before:
                 return None
+            self.check_stop()
+            if agent and look and time.time() > look:  # is it slow, or does the page that is there now hang? That one never goes away
+                look = None
+                self.reacts(tab)
             time.sleep(0.02)
         wrong = tab.ended.get(n)
         if wrong:
@@ -763,25 +795,34 @@ class Browser:
         for n in range(1, times + 1):
             self.pressed = (tab, x, y, button)
             self.post(*self._mouse("mousedown", x, y, button, BUTTONS[button][1], times=n), tab, True)
-            with contextlib.suppress(Trouble):  # the page may be gone by then
+            try:
                 self.call(*self._mouse("mouseup", x, y, button, times=n), tab, True, timeout=10, dialog=True)
-            self.pressed = None
+            except Trouble:
+                pass  # the page may be gone by then
+            finally:
+                self.pressed = None
 
     def wheel(self, tab, x, y, dx, dy, mods=0, agent=False):
         self.call("Page.dispatchWheelEvent", {"x": x, "y": y, "deltaX": dx, "deltaY": dy, "deltaZ": 0, "modifiers": self._mods(mods)}, tab, agent, dialog=True)
 
-    def _key(self, tab, kind, key, code, number, text="", again=False, agent=False):
-        values = {"type": kind, "key": key, "code": code, "keyCode": number, "location": 2 if code.endswith("Right") and len(key) > 1 and "Arrow" not in code else 1 if code.endswith("Left") and "Arrow" not in code else 3 if code.startswith("Numpad") else 0, "repeat": again}
+    @staticmethod
+    def _values(kind, key, code, number, again=False):
+        return {"type": kind, "key": key, "code": code, "keyCode": number, "location": 2 if code.endswith("Right") and len(key) > 1 and "Arrow" not in code else 1 if code.endswith("Left") and "Arrow" not in code else 3 if code.startswith("Numpad") else 0, "repeat": again}
+
+    def _key(self, tab, kind, key, code, number, text="", again=False, agent=False, wait=True):
+        values = self._values(kind, key, code, number, again)
         if text and kind == "keydown":
             values["text"] = text
-        with contextlib.suppress(Trouble):  # a key that opens another page never gets its answer
+        if not wait:
+            return self.post("Page.dispatchKeyEvent", values, tab, agent)
+        with contextlib.suppress(Trouble, Stopped):  # a key that opens another page never gets its answer. And after a stop it still has to come up again
             self.call("Page.dispatchKeyEvent", values, tab, agent, timeout=10, dialog=True)
 
-    def hold(self, tab, mods, agent=False):
+    def hold(self, tab, mods, agent=False, wait=True):
         """Press or let go of Alt, Control, Meta and Shift, until just these are down."""
         for bit, key, code, number in HOLD:
             if (tab.held ^ mods) & bit:
-                self._key(tab, "keydown" if mods & bit else "keyup", key, code, number, agent=agent)
+                self._key(tab, "keydown" if mods & bit else "keyup", key, code, number, agent=agent, wait=wait)
                 tab.held ^= bit
 
     def key(self, tab, combination, agent=True):
@@ -804,13 +845,23 @@ class Browser:
 
     def _press(self, tab, key, code, number, agent):
         self._key(tab, "keydown", key, code, number, agent=agent)
-        self._key(tab, "keyup", key, code, number, agent=agent)
+        self._key(tab, "keyup", key, code, number)  # also when you took control just now, or it would stay down and repeat
+
+    def let_go(self):
+        """No key or button is down after this. Camoucat repeats a key that stays down, for ever. Without waiting, because the page may hang."""
+        down, self.down = self.down, {}
+        with contextlib.suppress(Trouble):
+            for tab, message in down.values():
+                self.post(*message, tab)
+            for tab in list(self.tabs):
+                self.hold(tab, 0, wait=False)
 
     def write(self, tab, text, agent=False):
         """Put text in the field that is in use. Without one, for example in a game, the page gets the keys."""
         self.hold(tab, 0, agent)
         if len(text) <= 300 and "\n" not in text and self.evaluate(tab, "document.activeElement === document.body || !document.activeElement"):
             for c in text:
+                self.check_stop()
                 self._press(tab, c, *key_of(c), agent=agent)
         else:
             self.call("Page.insertText", {"text": text}, tab, agent, timeout=60, dialog=True)
@@ -848,7 +899,7 @@ class Browser:
     # ---------------------------------------------------------------- who has control
 
     def take(self):
-        with self.writing:  # after this, nothing from Claude can get through
+        with self.writing:  # after this, nothing from the model can get through
             self.human = True
             self.back.clear()
             left, self.pressed = self.pressed, None
@@ -857,20 +908,24 @@ class Browser:
         self.touch()
 
     def release(self):
-        with contextlib.suppress(Trouble):
-            self.hold(self.active, 0)
-        for tab in list(self.tabs):
-            tab.seen = None  # you may have changed anything
-        with self.writing:
-            self.human = False
-            self.back.set()
+        free = self.hands.acquire(timeout=3)  # what you did last comes first, unless the page hangs
+        try:
+            self.let_go()
+            for tab in list(self.tabs):
+                tab.seen = None  # you may have changed anything
+            with self.writing:
+                self.human = False
+                self.back.set()
+        finally:
+            if free:
+                self.hands.release()
         self.touch()
 
     # ---------------------------------------------------------------- for the page
 
     def state(self):
         t = self.active
-        return {"human": self.human, "blocked": self.blocked, "closed": self.closed, "width": self.size[0], "height": self.size[1], "fixed": self.fixed, "url": t.url if t.url != "about:blank" else "", "loading": t.loading,
+        return {"human": self.human, "blocked": self.blocked, "closed": self.closed, "width": self.size[0], "height": self.size[1], "fixed": self.fixed, "url": t.url if t.url != "about:blank" else "",
                 "tabs": [{"id": x.target, "title": x.title or x.url, "on": x is t} for x in list(self.tabs)], "scripted": t.scripted, "dialog": t.dialog and {k: t.dialog[k] for k in ("kind", "text", "value")}, "chooser": t.chooser and {"many": t.chooser["many"]},
                 "downloads": [dict(d) for d in list(self.downloads.values())[-3:]]}
 
@@ -901,11 +956,24 @@ class Browser:
         finally:
             with self.writing:
                 self.viewers -= 1
+            if self.human and not self.viewers:  # you closed the page, perhaps with a key down
+                self.let_go()
             with contextlib.suppress(Trouble):
                 self._cast()
 
     def do(self, events):
         """What the user does in the live view. Only while the user has control."""
+        with self.hands:
+            fine = not self.human  # then nothing is done, so nothing of the model's is let go
+            try:
+                answer = self._do(events)
+                fine = self.human
+                return answer
+            finally:
+                if not fine:  # the rest doesn't come any more, so no key would be let go
+                    self.let_go()
+
+    def _do(self, events):
         answer = {}
         for e in events:
             if not self.human:
@@ -923,6 +991,10 @@ class Browser:
                 elif kind == "move":
                     self.post(*self._mouse("mousemove", x, y, button, held, mods), t)
                 else:  # what you type next is for the field you clicked
+                    if kind == "down":
+                        self.down["mouse"] = t, self._mouse("mouseup", x, y, button)
+                    else:
+                        t = self.down.pop("mouse", (t,))[0]
                     with contextlib.suppress(Trouble):
                         self.call(*self._mouse("mousedown" if kind == "down" else "mouseup", x, y, button, held, mods, int(e.get("n", 1))), t, timeout=5, dialog=True)
             elif kind == "key" and e.get("key") == " " and not e.get("up") and (choice := self._select_in_use(t)):
@@ -935,9 +1007,14 @@ class Browser:
                     continue
                 self.hold(t, int(e.get("m", 0)))
                 text = str(e.get("text", ""))
-                self._key(t, "keyup" if up else "keydown", key, str(e.get("code", "")), int(e.get("v", 0)), text if len(text) == 1 and text >= " " else "", bool(e.get("again")))
+                code, number = str(e.get("code", "")), int(e.get("v", 0))
+                if up:
+                    t = self.down.pop(code or key, (t,))[0]  # where it went down, also when that opened another tab
+                else:
+                    self.down[code or key] = t, ("Page.dispatchKeyEvent", self._values("keyup", key, code, number))
+                self._key(t, "keyup" if up else "keydown", key, code, number, text if len(text) == 1 and text >= " " else "", bool(e.get("again")))
             elif kind == "free":  # the view isn't in use any more, so no key is down
-                self.hold(t, 0)
+                self.let_go()
             elif kind == "text":
                 self.write(t, str(e["text"]))
             elif kind == "copy":
@@ -1022,7 +1099,7 @@ class Browser:
         self._show(tab)
 
     def script(self, tab, code):
-        """Run Claude's JavaScript in the page's own world, and give the value of its last line as JSON, or None."""
+        """Run the model's JavaScript in the page's own world, and give the value of its last line as JSON, or None."""
         world = tab.worlds.get(tab.main, {}).get("")
         if not world:
             raise Trouble("The page is being loaded. Try again in a moment.")
@@ -1031,7 +1108,7 @@ class Browser:
             try:
                 self.evaluate(tab, "(async () => {%s\n}, 0)" % body)
                 return True
-            except Gone:
+            except (Gone, Stuck):
                 raise
             except Trouble as e:
                 self.wrong = str(e)
@@ -1042,8 +1119,13 @@ class Browser:
         if body is None:
             raise Trouble(self.wrong)
         whole = "(async () => { const v = await (async () => {%s\n})(); let t; try { t = JSON.stringify(v, null, 1); } catch {} return v === undefined ? '' : typeof v === 'string' ? 's' + v : 'j' + (t ?? String(v)); })()" % body
-        r = self.call("Runtime.callFunction", {"executionContextId": world, "functionDeclaration": "(utilityScript, ...args) => utilityScript.evaluate(...args)", "returnByValue": True,
-                                               "args": [{"value": None}, {"value": False}, {"value": True}, {"value": "mw:" + whole}, {"value": 0}]}, tab, True, timeout=30, dialog=True)
+        params = {"executionContextId": world, "functionDeclaration": "(utilityScript, ...args) => utilityScript.evaluate(...args)", "returnByValue": True,
+                  "args": [{"value": None}, {"value": False}, {"value": True}, {"value": "mw:" + whole}, {"value": 0}]}
+        try:
+            r = self.call("Runtime.callFunction", params, tab, True, timeout=30, dialog=True)
+        except Stuck:
+            self.reacts(tab)
+            raise Trouble("The script didn't end within 30 seconds. It may still be waiting for something, but the page reacts.")
         return "" if r is None else self._result(r, "The script failed")
 
     def console_text(self, tab):
@@ -1134,7 +1216,7 @@ def address(url):
 
 
 class Browsers:
-    """The browsers of all chats, and what Claude does with them."""
+    """The browsers of all chats, and what the model does with them."""
 
     def __init__(self, box):
         self.box, self.lock, self.running, self.locks = box, threading.Lock(), {}, {}
@@ -1162,7 +1244,7 @@ class Browsers:
                 return b
             if b:
                 b.close()
-            self.running[cid] = b = Browser(self.box, cid, where, self.box._memory(most=self.box.settings.browser_gb))
+            self.running[cid] = b = Browser(self.box, cid, where, self.box.browser_memory())
         self.on_change(cid)
         return b
 
@@ -1175,7 +1257,7 @@ class Browsers:
             self.on_change(b.cid)
 
     def forget(self, cid):
-        """Claude no longer has what it saw of the pages, after a summary for example. So it gets whole pages again."""
+        """The model no longer has what it saw of the pages, after a summary for example. So it gets whole pages again."""
         b = self.get(cid)
         for tab in list(b.tabs) if b else ():
             tab.seen = tab.pictured = None
@@ -1188,12 +1270,19 @@ class Browsers:
         """Somebody watches or controls a browser that needs this container."""
         return any(b.where == cid and b.alive() and (b.human or b.viewers) for b in list(self.running.values()))
 
-    # ---------------------------------------------------------------- what Claude does
+    # ---------------------------------------------------------------- what the model does
 
     def act(self, cid, where, given, cancel):
-        """One action of Claude. Returns (content, extra)."""
+        """One action of the model. Returns (content, extra)."""
         with self.box.using(where):
-            return self._act_or_wait(self.start(cid, where), given, cancel)
+            b = self.start(cid, where)
+            b.own.cancel, began = cancel, b.sent
+            try:
+                return self._act_or_wait(b, given, cancel)
+            except Stopped:
+                raise Trouble("Stopped before it was done%s." % (", so it may be partly done" if b.sent > began else ""))
+            finally:
+                b.own.cancel = None
 
     def _act_or_wait(self, b, given, cancel):
         if b.human:
@@ -1222,8 +1311,8 @@ class Browsers:
         return content, dict(extra, url=b.active.url, title=b.active.title)
 
     def _wait(self, b, cancel, done="no"):
-        """The user has control. What of Claude's action isn't done yet is not done later either: the page will be a
-        different one. Claude has to know exactly, or it might buy or send something twice."""
+        """The user has control. What of the model's action isn't done yet is not done later either: the page will be a
+        different one. The model has to know exactly, or it might buy or send something twice."""
         said = {"no": "Your action was not done", "part": "Your action was cut off in the middle, so it may be partly done", "yes": "Your action was done before that"}[done]
         end = time.time() + LONGEST_WAIT
         b.blocked = True

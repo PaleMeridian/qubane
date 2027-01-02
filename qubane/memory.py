@@ -1,4 +1,4 @@
-"""Memory buckets: texts that Claude keeps between chats, each with a purpose and a hard limit.
+"""Memory buckets: texts that the model keeps between chats, each with a purpose and a hard limit.
 
 A bucket is used in the chats you connect it to, or in every chat. When there are several, changes are made one after
 the other, and a chat that hasn't seen the newest text gets it with its next message."""
@@ -65,7 +65,7 @@ class Buckets:
                 text = str(changes["text"]).replace("\r\n", "\n").strip("\n")
                 if text != b["text"]:
                     if version is not None and version != b["version"]:
-                        raise SandboxError("Claude changed this memory while you had it open. Copy what you wrote, then open it again.")
+                        raise SandboxError("The model changed this memory while you had it open. Copy what you wrote, then open it again.")
                     if len(text) > most:
                         raise SandboxError("That is %d characters, and the limit is %d." % (len(text), most))
                     values["text"] = text
@@ -94,7 +94,7 @@ class Buckets:
             self.get(bid)
             self.store.delete_bucket(bid)
 
-    # -- for Claude
+    # -- for the model
 
     @staticmethod
     def note(b):
@@ -119,7 +119,7 @@ class Buckets:
         return out + ["[Memory \"%s\" isn't connected to this chat any more. Go on without it.]" % n for n, v in told.items() if v is not None and n not in names]
 
     def change(self, cid, name, new, old, known):
-        """Claude changes a bucket. known: the version it has seen. Returns (what to tell Claude, what the page shows)."""
+        """The model changes a bucket. known: the version it has seen. Returns (what to tell the model, what the page shows)."""
         with self.lock:
             have = self.of(cid)
             b = next((b for b in have if b["name"].casefold() == " ".join(name.split()).casefold()), None)

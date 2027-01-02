@@ -67,12 +67,12 @@ const FACES = { image: ["file-image", "Image"], table: ["file-spreadsheet", "Tab
 const CODE = /\.(js|mjs|ts|tsx|jsx|css|py|rs|go|c|h|cpp|java|sh|json|ya?ml|toml|php|rb|sql|xml|vue|swift|kt)$/i;
 export const face = (path) => FACES[kindOf(path)] || (CODE.test(path) ? ["file-code", "Code"] : ["file", "File"]); // its icon, and what it is
 export const format = (path) => ending(path).toUpperCase();
-const fetched = async (cid, path) => {
-  const r = await fetch("/api/chats/" + cid + "/file", { method: "POST", headers: { "X-Qubane-Key": app.key(), "Content-Type": "application/json" }, body: JSON.stringify({ path }) });
+const fetched = async (cid, path, awake) => { // awake: not when the container would have to start for it
+  const r = await fetch("/api/chats/" + cid + "/file", { method: "POST", headers: { "X-Qubane-Key": app.key(), "Content-Type": "application/json" }, body: JSON.stringify({ path, awake }) });
   if (!r.ok) throw new Error((await r.json()).error);
   return r.arrayBuffer();
 };
-const saved = async (cid, path) => { const s = sessions.get("file-" + path); if (s?.edit && s.cid === cid) await s.save(); return fetched(cid, path); }; // with what you typed just now
+const saved = async (cid, path) => { const s = sessions.get("file-" + path); if (s?.cid === cid && s.view.dirty() && !(await s.save())) return s.now(); return fetched(cid, path); }; // with what you typed just now
 export async function downloadFile(cid, path) { download(new Blob([await saved(cid, path)]), path.split("/").pop()); }
 export async function downloadAll(cid, paths, name) { // as one zip file
   const { Zip } = await import("/zip.js"), zip = new Zip(), lost = [];
@@ -88,7 +88,7 @@ export async function downloadAll(cid, paths, name) { // as one zip file
 
 export async function openFile(path, title, behind = false) {
   const cid = app.chat.id, name = path.split("/").pop();
-  await show({ key: "file-" + path, title: title || name, sub: path, kind: kindOf(path) || "text", name, get: () => fetched(cid, path), path, cid, behind });
+  await show({ key: "file-" + path, title: title || name, sub: path, kind: kindOf(path) || "text", name, get: (awake) => fetched(cid, path, awake), path, cid, behind });
 }
 export function openText(text, kind, title) {
   const names = { html: "page.html", svg: "picture.svg", table: "table.csv", mermaid: "diagram.mmd", dot: "diagram.dot", markdown: "text.md" };
@@ -97,40 +97,49 @@ export function openText(text, kind, title) {
 
 const tabOf = (what) => ({ key: what.key, title: what.title, name: what.path ? what.name : what.title, image: face(what.name)[0], sub: what.sub });
 
-// Documents stay open: they follow what Claude does to them, and the pencil lets you change them.
+// Documents stay open: they follow what the model does to them, and the pencil lets you change them.
 const sessions = new Map(); // the tab's key -> its session
 const MAKE = { markdown: async (o) => (await import("/doc.js")).docView(o), word: async (o) => (await import("/word.js")).wordView(o), sheet: async (o) => (await import("/sheet.js")).sheetView(o) };
+const MOST_WRITING = 400000; // bytes of Markdown. A longer one is only shown as it's written
 async function openDocument(what) {
   const open = sessions.get(what.key);
   if (open && panelOpen(what.key)) { if (!what.behind) bring(what.key); return open.refresh(); } // you may be typing in it
   openPanel({ ...tabOf(what), behind: what.behind, body: el("p", { class: "hint" }, "Opening...") });
   const word = el("span", { class: "hint saved", role: "status" }), actions = el("span", { class: "actions" }), folder = what.path.match(/^\/shared\/([^/]+)/)?.[1];
-  const locked = what.path.startsWith("/skills/") || folder && app.info()?.folders.find((f) => f.name === folder)?.level === "read";
-  const s = new Session({ cid: what.cid, path: what.path, get: what.get, make: MAKE[what.kind], status: (t) => { word.textContent = t === "Not saved" || s.edit && t !== "Editing" ? t : ""; } });
+  const level = () => app.info()?.folders.find((f) => f.name === folder)?.level, had = level(), closed = () => what.path.startsWith("/skills/") || level() === "read" || !!had && !level();
+  let locked = closed();
+  const s = new Session({ cid: what.cid, path: what.path, get: what.get, make: MAKE[what.kind], keep: async () => download(new Blob([await s.now()]), what.name), status: (t) => { word.textContent = t === "Not saved" || s.edit && t !== "Editing" ? t : ""; } });
   s.key = what.key;
   const old = () => show(what, true), menu = (e) => pop(e.currentTarget, { title: "Document", end: true },
-    what.kind === "markdown" && line("file-text", "Save as Word", attempt(async () => download(new Blob([await (await import("/toword.js")).toWord(s.view.text(), picture)]), what.name.replace(/\.[^.]+$/, "") + ".docx"))),
-    line("folder-output", "Download", attempt(async () => { if (s.edit) await s.save(); download(new Blob([s.bytes]), what.name); })),
-    what.kind === "markdown" && line("file-code", "Show the Markdown", attempt(async () => { if (s.edit) await s.save(); await old(); })));
+    what.kind === "markdown" && line("file-text", "Save as Word", attempt(async () => download(new Blob([await (await import("/toword.js")).toWord((await import("/doc.js")).withoutFront(s.view.text()), picture)]), what.name.replace(/\.[^.]+$/, "") + ".docx"))),
+    line("folder-output", "Download", attempt(async () => { if (s.edit) await s.save(); await s.keep(); })),
+    what.kind === "markdown" && line("file-code", "Show the Markdown", attempt(async () => { if (await s.leave()) await old(); })));
   const head = () => actions.replaceChildren(word, ...[!locked && !s.view?.fixed && (s.edit ? el("button", { class: "button small", type: "button", onclick: () => turn(false) }, "Done") : act("pencil", "Edit", () => turn(true))), act("ellipsis", "More", menu)].filter(Boolean));
-  const turn = (on) => { s.setEdit(on); head(); };
+  const turn = async (on) => { if (on && s.view.fixed) app.say(s.view.fixed); else if (on || await s.leave()) s.setEdit(on); head(); }; // it may have become one that can't be edited
+  s.access = () => { // you may have changed what the model can do with its folder
+    if (what.cid !== app.info()?.id || closed() === locked) return;
+    locked = !locked;
+    if (locked && s.edit) { s.setEdit(false); if (!s.view.dirty()) app.say(what.name + " can only be read now, because you changed the access to its folder."); }
+    head();
+  };
   try {
     const bytes = new Uint8Array(await what.get());
     if (!panelOpen(what.key)) return;
-    if (what.kind === "markdown" && (bytes.length > 400000 || bytes.subarray(0, 8192).includes(0))) return show(what, true);
+    if (what.kind === "markdown" && (bytes.length > MOST_WRITING || bytes.subarray(0, 8192).includes(0))) return show(what, true);
     s.make = async (o) => { // on the page first: a frame only starts there
       const view = await MAKE[what.kind](o);
       head();
-      openPanel({ ...tabOf(what), fill: true, actions: [actions], body: view.node, plain: what.kind !== "markdown", onclose: () => { if (sessions.get(what.key) === s) sessions.delete(what.key); return s.close(); } });
+      openPanel({ ...tabOf(what), fill: true, actions: [actions], body: view.node, plain: what.kind !== "markdown", hold: () => s.leave(), onclose: () => { if (sessions.get(what.key) === s) sessions.delete(what.key); return s.close(); } });
       return view;
     };
     await s.open(bytes);
     if (panelOpen(what.key)) sessions.set(what.key, s);
-    if (s.view.fixed) { head(); app.say("This file isn't UTF-8 text, so it can only be read here."); }
+    if (s.view.fixed) { head(); app.say(s.view.fixed); }
   } catch (e) {
     openPanel({ ...tabOf(what), fill: true, actions: [el("button", { class: "bare", type: "button", onclick: attempt(async () => download(new Blob([await what.get()]), what.name)) }, "Download")], body: el("p", { class: "problem" }, "It could not be shown: " + e.message) });
   }
 }
+export const accessMayDiffer = () => { for (const s of sessions.values()) s.access(); };
 async function picture(kind, text) { // a diagram as a PNG, which every Word can show
   const { src } = await drawing(kind, text, false), img = new Image();
   img.src = src;
@@ -143,33 +152,38 @@ async function picture(kind, text) { // a diagram as a PNG, which every Word can
   return { png: new Uint8Array(await (await new Promise((done) => canvas.toBlob(done, "image/png"))).arrayBuffer()), width, height };
 }
 
+const turns = new Map(); // the tab's key -> how often something was shown there: what comes late doesn't take the place of what came after it
 async function show(what, source = false, libraries = false) {
   if (what.path && !source && MAKE[what.kind]) return openDocument(what);
   if (["doc", "xls", "ppt", "pptx"].includes(ending(what.name))) what.old = ending(what.name) === "pptx" ? "PowerPoint files can't be shown here." : "This is an older Office format, which can't be shown here.";
+  const turn = (turns.get(what.key) || 0) + 1, late = () => turns.get(what.key) !== turn;
+  turns.set(what.key, turn);
   openPanel({ ...tabOf(what), behind: what.behind, body: el("p", { class: "hint" }, "Opening...") });
   let data;
-  try { data = await what.get(); } catch (e) { openPanel({ ...tabOf(what), fill: true, body: el("p", { class: "problem" }, e.message) }); return; }
-  if (!panelOpen(what.key)) return;
+  try { data = await what.get(); } catch (e) { if (!late()) openPanel({ ...tabOf(what), fill: true, body: el("p", { class: "problem" }, e.message) }); return; }
+  if (!panelOpen(what.key) || late()) return;
   const end = ending(what.name), bytes = new Uint8Array(data), binary = what.kind === "pdf" || (what.kind === "image" && end !== "svg") || bytes.subarray(0, 8192).includes(0);
   const text = binary ? null : new TextDecoder().decode(data), blob = new Blob([data], { type: TYPES[end] || "application/octet-stream" });
-  const rendered = !source && !(what.kind === "text");
+  const rendered = !source && !(what.kind === "text"), long = what.kind === "markdown" && bytes.length > MOST_WRITING;
   const button = (name, title, onclick) => el("button", { class: "bare", type: "button", title, onclick: app.attempt(async () => onclick()) }, name);
   const actions = [
-    !binary && what.kind !== "text" && button(source ? "Rendered" : "Source", source ? "Show it as it's meant to look" : "Show the text behind it", () => show(what, !source, libraries)),
+    !binary && what.kind !== "text" && !long && button(source ? "Rendered" : "Source", source ? "Show it as it's meant to look" : "Show the text behind it", () => show(what, !source, libraries)),
     text !== null && button("Copy", "Copy the text", async () => { await navigator.clipboard.writeText(text); app.say("Copied."); }),
     button("Download", "Save it on your PC", () => download(blob, what.name)),
     what.path && button("Reload", "Read the file again", () => show(what, source, libraries)),
   ].filter(Boolean);
   let body, plain = false, onclose;
   try {
-    if (!rendered) body = text === null ? el("p", { class: "hint" }, (what.old || "This isn't a text file.") + " Download it to open it with another program.") : code(text.length > 1e6 ? text.slice(0, 1e6) + "\n[...]" : text, { py: "python", js: "javascript", ts: "typescript", sh: "bash", yml: "yaml", mmd: "", rs: "rust" }[end] ?? (what.kind === "html" ? "html" : end));
+    if (long && text !== null) body = el("div", {}, el("p", { class: "hint" }, "This text is too long to show it formatted."), code(text.length > 1e6 ? text.slice(0, 1e6) + "\n[...]" : text, ""));
+    else if (!rendered) body = text === null ? el("p", { class: "hint" }, (what.old || "This isn't a text file.") + " Download it to open it with another program.") : code(text.length > 1e6 ? text.slice(0, 1e6) + "\n[...]" : text, { py: "python", js: "javascript", ts: "typescript", sh: "bash", yml: "yaml", mmd: "", rs: "rust" }[end] ?? (what.kind === "html" ? "html" : end));
     else if (what.kind === "pdf") ({ body, onclose } = await pdf(bytes));
-    else if (what.kind === "image") { const src = end === "svg" ? svgAddress(text) : URL.createObjectURL(blob); body = el("div", { class: "sheet" }, el("img", { src, alt: what.name })); onclose = () => URL.revokeObjectURL(src); }
+    else if (what.kind === "image") { const src = end === "svg" ? svgAddress(text) : URL.createObjectURL(blob); body = el("div", { class: "sheet" }, el("img", { src, alt: what.name, onerror: (e) => e.target.replaceWith(el("p", { class: "problem" }, "It could not be shown: This isn't a picture that can be read.")) })); onclose = () => URL.revokeObjectURL(src); }
     else if (what.kind === "html") { ({ body } = await page(what, text, libraries, () => show(what, false, true))); plain = true; }
     else if (what.kind === "table") body = table(text, end === "tsv" ? "\t" : null);
-    else if (what.kind === "markdown") body = text.length > 300000 ? code(text, "") : markdown(text);
+    else if (what.kind === "markdown") body = markdown(text);
     else { const d = await drawing(what.kind, text); body = el("div", { class: "sheet" }, el("img", { src: d.src, alt: what.title })); actions.splice(2, 0, button("Save SVG", "Save the drawing", () => download(new Blob([d.svg], { type: "image/svg+xml" }), "diagram.svg"))); }
   } catch (e) { body = el("div", {}, el("p", { class: "problem" }, "It could not be shown: " + e.message), text !== null && code(text, "")); }
+  if (late()) return onclose?.();
   openPanel({ ...tabOf(what), fill: true, actions, body, onclose, plain });
 }
 
@@ -280,7 +294,8 @@ function table(text, mark) {
   const chart = () => {
     const [k, a, b] = [kind, x, y].map((l) => l.querySelector("select").value);
     x.hidden = y.hidden = !k;
-    plot.replaceChildren(...(k ? [draw(k, order.map((r, n) => [a === "" ? n + 1 : numeric[a] ? number(r[a]) : r[a], number(r[b])]).filter((p) => !isNaN(p[1])), a !== "" && !numeric[a])] : []));
+    const points = k ? order.map((r, n) => [a === "" ? n + 1 : numeric[a] ? number(r[a]) : r[a], number(r[b])]).filter((p) => !isNaN(p[1])) : [];
+    plot.replaceChildren(...(k ? [draw(k, points, a !== "" && !numeric[a])] : []), ...(k === "bar" && points.length > MOST_BARS ? [el("p", { class: "hint" }, "Only the first " + MOST_BARS + " of " + points.length.toLocaleString() + " rows are drawn as bars.")] : []));
   };
   for (const l of [kind, x, y]) l.addEventListener("change", chart);
   chart();
@@ -288,9 +303,10 @@ function table(text, mark) {
     el("div", { class: "scroll" }, el("table", {}, el("thead", {}, el("tr", {}, ...heads)), body)), el("p", {}, info, " ", more));
 }
 
+const MOST_BARS = 200;
 function draw(kind, points, names) { // a small chart: one series, with a value on hover
   const W = 760, H = 280, L = 62, B = 34, T = 12, R = 12;
-  if (kind === "bar" && points.length > 200) points = points.slice(0, 200);
+  if (kind === "bar") points = points.slice(0, MOST_BARS);
   if (points.length > 5000) { const step = Math.ceil(points.length / 5000); points = points.filter((_, i) => i % step === 0); }
   if (!points.length) return el("p", { class: "hint" }, "There are no numbers to draw.");
   const svg = (tag, attributes, ...inside) => { const n = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const [a, v] of Object.entries(attributes)) n.setAttribute(a, v); n.append(...inside); return n; };

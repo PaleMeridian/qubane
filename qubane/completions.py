@@ -7,10 +7,13 @@ from .llm import ModelError, events
 
 STOPS = {"length": "max_tokens", "content_filter": "refusal", "tool_calls": "tool_use", "function_call": "tool_use"}
 THOUGHTS = ("reasoning_content", "reasoning")  # what servers call the reasoning
+DONE = "Done."  # stands between results and what you wrote after them, for services that want a reply there
 
 
-def turns(messages, system):
-    """A conversation as this API has it. Results can only be text, so their pictures come after them, as if you had sent them."""
+def turns(messages, system, thoughts=False, ids=str, between=False):
+    """A conversation as this API has it. Results can only be text, so their pictures come after them, as if you had sent them.
+    thoughts: DeepSeek refuses a chat in which a reply has no reasoning, such as one of another model. A space is enough for it.
+    ids: makes the id of a call fit. between: does it want a reply between results and a message, as Mistral does?"""
     out = [{"role": "system", "content": system}] if system else []
     for m in messages:
         if m["role"] == "assistant":
@@ -20,18 +23,20 @@ def turns(messages, system):
                     kept.update(b["block"], calls={**kept.get("calls", {}), **b["block"].get("calls", {})})
             for b in m["content"]:
                 if b["type"] == "tool_use":
-                    calls.append(dict({"id": b["id"], "type": "function", "function": {"name": b["name"], "arguments": json.dumps(b["input"], ensure_ascii=False)}}, **kept.get("calls", {}).get(b["id"], {})))
-            out.append(dict({"role": "assistant", "content": text or (None if calls else "")}, **{k: kept[k] for k in THOUGHTS if k in kept}, **({"tool_calls": calls} if calls else {})))
+                    calls.append(dict({"id": ids(b["id"]), "type": "function", "function": {"name": b["name"], "arguments": json.dumps(b["input"], ensure_ascii=False)}}, **kept.get("calls", {}).get(b["id"], {})))
+            out.append(dict({"role": "assistant", "content": text or (None if calls else "")}, **{k: kept[k] for k in THOUGHTS if k in kept} or ({"reasoning_content": " "} if thoughts else {}), **({"tool_calls": calls} if calls else {})))
             continue
         parts = []
         for b in m["content"]:
             if b["type"] == "tool_result":
                 content = [{"type": "text", "text": b["content"]}] if isinstance(b["content"], str) else b["content"]
                 seen = [part(c) for c in content if c["type"] == "image"]
-                out.append({"role": "tool", "tool_call_id": b["tool_use_id"], "content": "\n".join([c["text"] for c in content if c["type"] == "text"] + ["[The picture follows.]"] * bool(seen))})
+                out.append({"role": "tool", "tool_call_id": ids(b["tool_use_id"]), "content": "\n".join([c["text"] for c in content if c["type"] == "text"] + ["[The picture follows.]"] * bool(seen))})
                 parts += [{"type": "text", "text": "[From the tool call above:]"}] * bool(seen) + seen
             else:
                 parts.append(part(b))
+        if parts and between and out and out[-1]["role"] == "tool":
+            out.append({"role": "assistant", "content": DONE})
         if parts:  # only text goes as plain text, because some servers take nothing else
             out.append({"role": "user", "content": parts if any(p["type"] != "text" for p in parts) else "\n\n".join(p["text"] for p in parts)})
     return out
@@ -39,6 +44,19 @@ def turns(messages, system):
 
 def part(b):
     return {"type": "text", "text": b["text"]} if b["type"] == "text" else {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (b["source"]["media_type"], b["source"]["data"])}}
+
+
+def parts(content):
+    """The texts in the content of a reply. Mistral sends a list when a model thinks, with its thoughts in it: those come as ("thinking", text)."""
+    if isinstance(content, str):
+        return [content] if content else []
+    out = []
+    for p in [p for p in content if isinstance(p, dict)] if isinstance(content, list) else ():
+        text = p.get("thinking") if p.get("type") == "thinking" else p.get("text")
+        text = "".join(t.get("text") or "" for t in text) if isinstance(text, list) else text
+        if text:
+            out.append(("thinking", text) if p.get("type") == "thinking" else text)
+    return out
 
 
 def told(response, wrong):
@@ -101,8 +119,11 @@ def told(response, wrong):
                     if name == field:
                         thought += delta[name]
                         yield from write("thinking", delta[name])
-            if isinstance(delta.get("content"), str) and delta["content"]:
-                for what, text in split(delta["content"]) if kind != "text" else [("text", delta["content"])]:
+            for p in parts(delta.get("content")):
+                if isinstance(p, tuple):
+                    yield from write(*p)
+                    continue
+                for what, text in split(p) if kind != "text" else [("text", p)]:
                     yield from write(what, text)
             for c in delta.get("tool_calls") or ():
                 at, function = len(calls) if c.get("index") is None else c["index"], c.get("function") or {}

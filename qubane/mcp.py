@@ -26,6 +26,7 @@ import urllib.parse
 import urllib.request
 
 from . import windows
+from .llm import too_large
 from .sandbox import PROGRAMS, SECCOMP, SandboxError
 
 log = logging.getLogger("qubane")
@@ -36,7 +37,12 @@ META = "io.modelcontextprotocol/"
 MOST = 20 << 20                      # bytes of one answer
 CALL, HELLO = 300, 120               # seconds for a call, and for a program to start, which may first download itself
 TOOLS = 400                          # tools of one server that are looked at
+UNKNOWN = ("invalid_client", "unauthorized_client")  # what a sign-in service says to a program that it doesn't know (any more)
 TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+SECRET = re.compile(r"key(?!board|word)|token(?!i)|secret|pass(?!age|ive)|pwd|credential|cookie|signature|session|webhook|connection.?string|auth(?!or(?!iz))|(?<![a-z])(pat|pin|pw|otp|dsn|login)(?![a-z])", re.I)  # names of headers and variables whose value is one
+WORD = re.compile(r"[A-Z]?[a-z]{1,15}|[A-Z]{1,15}|\d{1,12}|[A-Za-z0-9]{1,3}")
+PLACE = re.compile(r"(?:https?:/|~|\.{0,2}|[A-Za-z]:)[\\/][\w\\/ .:-]*|[\w.+-]+@[\w-]+(?:\.[\w-]+)+")  # an address without a user, a path or an email address
+NAME = re.compile(r"(?=.{1,20}\Z)(?:[A-Z]?[a-z]+){1,4}\d{0,4}")  # a part of one, such as myProject2
 
 
 class Wrong(SandboxError):
@@ -44,11 +50,15 @@ class Wrong(SandboxError):
 
 
 class SignIn(Wrong):
-    """It wants to know who you are. challenge: what it said about that."""
+    """It wants to know who you are. challenge: what it said about that. more: it knows, but you haven't allowed enough for this."""
 
-    def __init__(self, challenge=""):
-        super().__init__("You have to sign in first, in Settings under MCP servers.")
-        self.challenge = challenge
+    def __init__(self, challenge="", more=False):
+        super().__init__("This needs more access than you allowed. Sign in again in Settings under MCP servers. What worked before still works." if more else "You have to sign in first, in Settings under MCP servers.")
+        self.challenge, self.more = challenge, more
+
+
+class Outdated(Wrong):
+    """The server didn't do it, because the tool isn't as it was when it was asked for its tools."""
 
 
 class Answered(Exception):
@@ -57,6 +67,16 @@ class Answered(Exception):
     def __init__(self, error):
         self.code, self.data = error.get("code"), error.get("data")
         super().__init__(" ".join(str(error.get("message") or "no reason given").split())[:1000])
+
+
+def is_secret(name, value):
+    """Everything is one, unless it's plainly something else: words, numbers and lists of them, addresses and paths. Those also stand in
+    texts, such as "issues" for the tools that you want. But not when the name says that it's a secret."""
+    if SECRET.search(name) and not (value.isdigit() and "tokens" in name.lower()) or re.match(r"(?i)(bearer|basic|token) ", value):
+        return True
+    value = re.sub(r"[^\W\d_a-zA-Z]", "a", value)  # letters like ü are letters too
+    parts = lambda signs: [p for p in re.split(signs, value) if p]
+    return not (all(WORD.fullmatch(p) for p in parts(r"[\s.,;_/-]+")) or PLACE.fullmatch(value) and all(WORD.fullmatch(p) or NAME.fullmatch(p) for p in parts(r"[\s.:@+~_\\/-]+")))
 
 
 # ------------------------------------------------------------------------- the web
@@ -118,7 +138,7 @@ def document(url, near=False):
 
 
 def read_json(raw):
-    """JSON from outside. Half characters, such as a cut-off emoji, could not be sent on to Claude."""
+    """JSON from outside. Half characters, such as a cut-off emoji, could not be sent on to the model."""
     try:
         return json.loads(json.dumps(json.loads(raw), ensure_ascii=False).encode("utf-16", "surrogatepass").decode("utf-16", "replace"))
     except RecursionError:
@@ -127,8 +147,11 @@ def read_json(raw):
 
 @contextlib.contextmanager
 def at_most(r, seconds):
-    """However slowly an answer trickles in: after this time the connection is cut."""
+    """However slowly an answer trickles in: after this time the connection is cut. Gives an event that tells whether it was."""
+    late = threading.Event()
+
     def cut():
+        late.set()
         inner = r
         for name in ("fp", "fp", "raw", "_sock"):  # an error wraps the answer once more
             inner = getattr(inner, name, inner)
@@ -138,7 +161,7 @@ def at_most(r, seconds):
     clock.daemon = True
     clock.start()
     try:
-        yield
+        yield late
     finally:
         clock.cancel()
 
@@ -214,6 +237,12 @@ class Speaker:
             raise Wrong("It speaks a version of MCP that Qubane doesn't know: %s." % str(version)[:40])
         self.old = version
 
+    @staticmethod
+    def asked(m):
+        """The answer when a server asks something itself, or None when it doesn't. Only "are you there" has one."""
+        if isinstance(m, dict) and "method" in m and "id" in m:
+            return {"jsonrpc": "2.0", "id": m["id"], **({"result": {}} if m["method"] == "ping" else {"error": {"code": -32601, "message": "not supported"}})}
+
     def tools(self):
         """[{"name", "about", "input", "reads"}]"""
         out, cursor = [], None
@@ -249,39 +278,58 @@ class Online(Speaker):
 
     def post(self, body, timeout, more):
         """Returns the result, or None for a message that gets no answer."""
-        data = json.dumps(body).encode()
+        data, host = json.dumps(body).encode(), urllib.parse.urlsplit(self.url).hostname
+        lost = " The call may have been carried out all the same." if body.get("method") == "tools/call" else ""
         headers = dict({"User-Agent": "Qubane", "Content-Type": "application/json", "Accept": "application/json, text/event-stream"}, **self.headers(), **more)
         try:
             r = web.open(urllib.request.Request(self.url, data, headers), timeout=timeout)
         except urllib.error.HTTPError as e:
             r = e
+        except TimeoutError:  # it took the request. Without a connection it's a URLError
+            raise Wrong("%s didn't answer within %d seconds.%s" % (host, timeout, lost))
         except (OSError, ValueError, http.client.HTTPException) as e:
-            raise Wrong("%s can't be reached: %s." % (urllib.parse.urlsplit(self.url).hostname, getattr(e, "reason", None) or e))
-        with r, at_most(r, timeout):
+            raise Wrong("%s can't be reached: %s." % (host, getattr(e, "reason", None) or e))
+        with r, at_most(r, timeout) as late:
             if r.status == 401 or r.status == 403 and "insufficient_scope" in (r.headers.get("WWW-Authenticate") or ""):
-                raise SignIn(r.headers.get("WWW-Authenticate") or "Bearer")
+                raise SignIn(r.headers.get("WWW-Authenticate") or "Bearer", more=r.status == 403 and "Authorization" in headers)
             if self.old and r.headers.get("Mcp-Session-Id"):
                 self.session = r.headers["Mcp-Session-Id"]
-            if "id" not in body:
+            if "id" not in body or "method" not in body:
                 return None
+            found = None
             try:
                 if r.headers.get_content_type() == "text/event-stream":
-                    found = next((m for m in events(r) if isinstance(m, dict) and m.get("id") == body["id"] and ("result" in m or "error" in m)), None)
+                    for m in events(r):
+                        if self.old and self.asked(m):  # an older server may wait for this before it goes on
+                            with contextlib.suppress(Wrong):
+                                self.post(self.asked(m), 10, self.since())
+                        elif isinstance(m, dict) and m.get("id") == body["id"] and ("result" in m or "error" in m):
+                            found = m
+                            break
                 else:
                     raw = r.read(MOST + 1)
                     if len(raw) > MOST:
                         raise Wrong("The answer is too large.")
+                    if r.length:  # reading up to a limit doesn't tell when something is missing
+                        raise http.client.IncompleteRead(raw, r.length)
                     found = read_json(raw or b"null")
             except (OSError, http.client.HTTPException) as e:
-                raise Wrong("It broke off in the middle of its answer: %s." % e)
+                if not late.is_set():
+                    raise Wrong("It broke off in the middle of its answer: %s.%s" % (e, lost))
             except ValueError:
-                found = None
+                pass
+            if found is None and late.is_set():
+                raise Wrong("It didn't finish its answer within %d seconds.%s" % (timeout, lost))
+            if r.status == 404 and self.session:  # it has forgotten this session. Most servers also say that as an error of their protocol
+                raise Refused(404)
             if isinstance(found, dict) and isinstance(found.get("error"), dict):
                 raise Answered(found["error"])
             if r.status in (301, 302, 303, 307, 308):
                 raise Wrong("That address leads to another one: %s" % str(r.headers.get("Location"))[:300])
             if r.status >= 400:
                 raise Refused(r.status)
+            if found is None and lost and r.headers.get_content_type() == "text/event-stream":  # some end it early on purpose, and want to be asked for the rest
+                raise Wrong("The connection ended before the result came." + lost)
             if not isinstance(found, dict) or not isinstance(found.get("result"), dict):
                 raise Wrong("It gave an answer that isn't MCP. Is this the right address?")
             return found["result"]
@@ -300,7 +348,7 @@ class Online(Speaker):
                 if e.code in (-32020, -32021) or e.code == -32022 and not set(known or ()) & set(SPOKEN):
                     raise Wrong("It speaks a version of MCP that Qubane doesn't know.")
             except (Refused, Wrong) as e:
-                if isinstance(e, SignIn) or isinstance(e, Wrong) and "can't be reached" in str(e):
+                if isinstance(e, SignIn) or isinstance(e, Wrong) and re.search("can't be reached|didn't answer", str(e)):
                     raise
             try:
                 self.old = OLD
@@ -308,6 +356,8 @@ class Online(Speaker):
                 self.post({"jsonrpc": "2.0", "method": "notifications/initialized"}, 30, self.since())
             except (Refused, Wrong, Answered) as e:
                 self.old = None
+                if isinstance(e, Refused) and (e.status >= 500 and e.status != 501 or e.status in (408, 429)):  # 501: a web server that doesn't take POST
+                    raise Wrong("It answered with status %d, so it's probably down or busy. Try again later." % e.status)
                 if isinstance(e, Refused):
                     raise Wrong("It doesn't answer as an MCP server (status %d). Such an address often ends in /mcp. The older kind that ends in /sse doesn't work here." % e.status)
                 raise e if isinstance(e, Wrong) else Wrong("It said: %s" % e)
@@ -339,7 +389,7 @@ class Online(Speaker):
                     continue
                 raise Wrong("It answered with status %d." % e.status)
             except Answered as e:
-                raise Wrong("It said: %s" % e)
+                raise (Outdated if tool and e.code == -32020 else Wrong)("It said: %s" % e)
 
     def close(self):
         pass
@@ -355,12 +405,30 @@ class Program(Speaker):
 
     def __init__(self, command, secrets_, stop):
         super().__init__()
-        self.stop, self.waiting, self.errors, self.gone = stop, {}, "", False
+        self.command, self.secrets, self.stop = command, secrets_, stop
+        self._start()
+
+    def _start(self):
+        self.waiting, self.errors, self.gone, self.heard = {}, "", False, False
         # Docker takes these values from its own surroundings, so they don't stand in the list of running programs.
-        self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ, **secrets_))
+        self.proc = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ, **self.secrets))
         self.letters = queue.SimpleQueue()  # written by a thread of its own: a program that doesn't read would hold up everything else
-        for work in (self._read, self._complain, self._send):
-            threading.Thread(target=work, daemon=True).start()
+        self.work = [threading.Thread(target=work, daemon=True) for work in (self._read, self._complain, self._send)]
+        for w in self.work:
+            w.start()
+
+    def _start_again(self):
+        """Programs made with the Rust SDK before 3.0 end when they get anything but the old greeting first. Did this one? Then
+        it's started once more. One that ended for a reason of its own says that instead, and isn't."""
+        self.letters.put(None)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            self.proc.wait(10)  # a trial's container has to be gone, because the next one has the same name
+        for w in self.work:
+            w.join(5)
+        if self.heard or self.proc.poll() is None or any(w.is_alive() for w in self.work) or self.errors.strip() and not re.search("initiali[sz]e|server/discover", self.errors, re.I):
+            return False
+        self._start()
+        return True
 
     def alive(self):
         return not self.gone and self.proc.poll() is None
@@ -384,9 +452,10 @@ class Program(Speaker):
                     break
                 with contextlib.suppress(Exception):  # whatever it says, the next line may be fine
                     m = read_json(line)
-                    if isinstance(m, dict) and "method" in m and "id" in m:  # it asks something. Only "are you there" has an answer
-                        self._write({"jsonrpc": "2.0", "id": m["id"], **({"result": {}} if m["method"] == "ping" else {"error": {"code": -32601, "message": "not supported"}})})
+                    if self.asked(m):
+                        self._write(self.asked(m))
                     elif isinstance(m, dict) and ("result" in m or "error" in m):
+                        self.heard = True
                         with self.lock:
                             place = self.waiting.pop(m.get("id"), None)
                         if place:
@@ -445,6 +514,12 @@ class Program(Speaker):
                 return self._write({"jsonrpc": "2.0", "method": "notifications/initialized"})
         if self.alive():
             raise Wrong("It didn't answer as an MCP server within %d seconds.%s" % (HELLO, " It said last:\n" + self.errors.strip()[-1500:] if self.errors.strip() else ""))
+        if self._start_again():
+            try:
+                self.welcomed(self.result(*self.ask("initialize", self.HELLO), HELLO))
+            except Answered as e:
+                raise Wrong("It said: %s" % e)
+            return self._write({"jsonrpc": "2.0", "method": "notifications/initialized"})
         self.result(n, [threading.Event(), None], 0)
 
     def send(self, method, params, timeout, tool=None):
@@ -521,9 +596,10 @@ def token(service, form, client):
         r = {}
     if status != 200 or not isinstance(r.get("access_token"), str):
         e = Wrong("Signing in didn't work: %s" % str(r.get("error_description") or r.get("error") or "status %d" % status)[:300])
+        e.code = r.get("error")
         e.over = bool(r.get("error") or status in (400, 401)) and status < 500 and status not in (408, 429) and r.get("error") not in ("temporarily_unavailable", "server_error", "slow_down")  # some say no with status 200
         raise e
-    return {"access": r["access_token"], "refresh": r.get("refresh_token"), "until": time.time() + float(r["expires_in"]) if isinstance(r.get("expires_in"), (int, float)) else None}
+    return {"access": r["access_token"], "refresh": r.get("refresh_token"), "until": time.time() + float(r["expires_in"]) if isinstance(r.get("expires_in"), (int, float)) else None, "scope": r.get("scope")}
 
 
 # ------------------------------------------------------------------------- all of them
@@ -553,7 +629,7 @@ class Servers:
         out = []
         for s in self.all():
             out.append({"id": s["id"], "name": s["name"], "kind": s["kind"], "address": s["address"], "always": bool(s["always"]), "problem": s["problem"], "names": sorted(s["secrets"]),
-                        "client": s["auth"].get("own", {}).get("id", ""), "signed_in": bool(s["auth"].get("token")), "sign_in": bool(s["auth"].get("challenge")) and not s["auth"].get("token"), "looking": s["id"] in self.busy,
+                        "client": s["auth"].get("own", {}).get("id", ""), "signed_in": bool(s["auth"].get("token")), "sign_in": bool(s["auth"].get("challenge")) and (not s["auth"].get("token") or bool(s["auth"].get("more"))), "looking": s["id"] in self.busy,
                         "tools": [{"name": t["name"], "about": " ".join(t["about"].split())[:300], "reads": t["reads"], "rule": self.rule(s, t)} for t in s["tools"]]})
         return out
 
@@ -568,14 +644,15 @@ class Servers:
 
     # -- setting them up
 
-    def save(self, given, sid=None):
+    def save(self, given, sid=None, beside=None):
+        """beside: only look whether it could be saved, together with others that have these names."""
         with self.lock:
             s = self.get(sid) if sid else {"name": "", "kind": "online", "address": "", "always": 0, "secrets": {}, "auth": {}, "rules": {}}
             name = " ".join(str(given.get("name", s["name"])).split())
             kind, where = given.get("kind", s["kind"]), str(given.get("address", s["address"])).strip()
             if not re.fullmatch(r"[\w .&+()'-]{1,40}", name):
                 raise SandboxError("The name can have up to 40 letters, digits and simple signs.")
-            if any(o["name"].casefold() == name.casefold() and o["id"] != sid for o in self.all()):
+            if any(o["name"].casefold() == name.casefold() and o["id"] != sid for o in self.all()) or name.casefold() in (beside or ()):
                 raise SandboxError("There is a server with that name already.")
             if kind == "online":
                 where = address(where if "://" in where else "https://" + where)
@@ -588,13 +665,15 @@ class Servers:
             else:
                 raise SandboxError("A server is online, or a program.")
             values = {}
-            for key, value in (given.get("secrets") or {}).items():  # None: as it was
+            for key, value in (given.get("secrets") or {}).items():  # None: as it was. {"was": its name until now}: the same under another name
                 key = str(key).strip()
                 if not (TOKEN if kind == "online" else re.compile(r"[A-Za-z_]\w*")).fullmatch(key) or key.upper() == "QUBANE_RUN":
                     raise SandboxError("“%s” can't be the name of a %s." % (key[:60], "header" if kind == "online" else "variable"))
-                value = s["secrets"].get(key, "") if value is None else str(value)
+                value = s["secrets"].get(value.get("was") if isinstance(value, dict) else key, "") if value is None or isinstance(value, dict) else str(value)
                 if re.search(r"[\r\n\0]", value):
                     raise SandboxError("The value of %s has a line break in it." % key)
+                if kind == "online" and any(c > "\xff" for c in value):
+                    raise SandboxError("The value of %s has letters in it that can't be sent in a header." % key)
                 values[key] = value
             if "secrets" not in given:
                 values = s["secrets"]
@@ -605,6 +684,8 @@ class Servers:
                     auth = {"own": own} if own["id"] else {}
             rules = {str(k): v for k, v in (given.get("rules") if isinstance(given.get("rules"), dict) else s["rules"]).items() if v in ("allow", "ask", "off")}
             values = {"name": name, "kind": kind, "address": where, "always": int(bool(given.get("always", s["always"]))), "secrets": values, "auth": auth, "rules": rules}
+            if beside is not None:
+                return None
             again = not sid or any(values[k] != s[k] for k in ("kind", "address", "secrets", "auth"))
             if again:
                 values.update(problem="", tools=[])
@@ -632,12 +713,21 @@ class Servers:
             found = {"New server": found}
         if not isinstance(found, dict) or not found or not all(isinstance(v, dict) and ("command" in v or "url" in v or "serverUrl" in v) for v in found.values()):
             raise SandboxError("There is no server in it. Each needs a command or a url.")
-        made = []
-        for name, v in found.items():
-            url, name = v.get("url") or v.get("serverUrl"), re.sub(r"[^\w .&+()'-]", " ", str(name))[:40].strip() or "Server"
-            made.append(self.save({"name": name, "kind": "online" if url else "local", "address": url or shlex.join([str(v["command"])] + [str(a) for a in v.get("args") or []]),
-                                   "secrets": {str(k): str(x) for k, x in (v.get("headers" if url else "env") or {}).items()}}))
-        return made
+        ready = []
+        for name, v in found.items():  # all of them first, so that it's all or nothing
+            url = v.get("url") or v.get("serverUrl")
+            more, args, named = v.get("headers" if url else "env") or {}, v.get("args") or [], [r["name"].casefold() for r in ready]
+            try:
+                if not url and not v.get("command"):
+                    raise SandboxError("It needs a command or a url.")
+                if not isinstance(more, dict) or not isinstance(args, list):
+                    raise SandboxError("Its headers or env must be between { and }, and its args between [ and ].")
+                ready.append({"name": re.sub(r"[^\w .&+()'-]", " ", name)[:40].strip() or "Server", "kind": "online" if url else "local", "address": url or shlex.join(map(str, [v["command"], *args])),
+                              "secrets": {k: x if isinstance(x, str) else "" if x is None else json.dumps(x) for k, x in more.items()}})
+                self.save(ready[-1], beside=named)
+            except SandboxError as e:
+                raise SandboxError("%s%s: %s" % ("Nothing was added. " if len(found) > 1 else "", name[:60], e))
+        return [self.save(r) for r in ready]
 
     def delete(self, sid):
         self.get(sid)
@@ -687,7 +777,7 @@ class Servers:
             except Wrong as e:
                 if not getattr(e, "over", False):
                     raise  # that may pass
-                self._signed_out(sid, auth.get("challenge") or "Bearer")
+                self._signed_out(sid, auth.get("challenge") or "Bearer", unknown=e.code in UNKNOWN)
                 raise SignIn(auth.get("challenge") or "")
             new["refresh"] = new["refresh"] or old["refresh"]
             with self.lock:
@@ -697,17 +787,19 @@ class Servers:
                 self.store.set_server(sid, auth=dict(now["auth"], token=new))
             return new
 
-    def _signed_out(self, sid, challenge):
+    def _signed_out(self, sid, challenge, unknown=False):
+        """unknown: the sign-in service no longer knows Qubane, which registers anew the next time. An ID that you entered stays."""
         with self.lock:
             s = self.get(sid)
-            self.store.set_server(sid, auth=dict({k: v for k, v in s["auth"].items() if k != "token"}, challenge=challenge), problem="")
+            self.store.set_server(sid, auth=dict({k: v for k, v in s["auth"].items() if k != "token" and not (unknown and k == "client")}, challenge=challenge), problem="")
         self.changed()
 
     @staticmethod
-    def hidden(s, value):
-        """The same without the keys of a server. One that repeats them would show them to Claude."""
+    def hidden(s, value, every=False):
+        """A text or a result without the keys of a server. One that repeats them would show them to the model. every: also without the
+        ordinary words among what is saved, as in earlier versions."""
         auth = s["auth"]
-        keys = [k for v in s["secrets"].values() for k in (v, v.rpartition(" ")[2])] + [(auth.get("token") or {}).get(k) for k in ("access", "refresh")] + [(auth.get(k) or {}).get("secret") for k in ("own", "client")]
+        keys = [k for name, v in s["secrets"].items() if every or is_secret(name, v) for k in (v, v.rpartition(" ")[2])] + [(auth.get("token") or {}).get(k) for k in ("access", "refresh")] + [(auth.get(k) or {}).get("secret") for k in ("own", "client")]
         keys = sorted({k for k in keys if k and len(k) >= 6}, key=len, reverse=True)
 
         def hide(v):
@@ -718,6 +810,26 @@ class Servers:
             return [hide(x) for x in v] if isinstance(v, list) else {hide(k): hide(x) for k, x in v.items()} if isinstance(v, dict) else v
         return hide(value) if keys else value
 
+    def described_by(self, s, tools):
+        """Tools as a server lists them, without its keys in what it says about them. Names and inputs stay, or they couldn't be used."""
+        return [dict(t, about=self.hidden(s, t["about"]), whole=True) for t in tools]
+
+    @staticmethod
+    def stale(s):
+        """Were its tools saved by an earlier version, which also hid words in names and inputs? Nobody can use those."""
+        return any("[key]" in json.dumps([t["name"], t["input"]]) and not t.get("whole") for t in s["tools"])
+
+    def mended(self, s, tools):
+        """What to save instead of tools that are stale. What you chose for one stays, and what asked before still asks."""
+        old, known = {t["name"]: self.hidden(s, t["name"], every=True) for t in tools}, {t["name"]: t for t in s["tools"]}
+        return {"tools": [dict(t, reads=t["reads"] and known.get(old[t["name"]], t)["reads"]) for t in tools], "rules": {**s["rules"], **{n: s["rules"][o] for n, o in old.items() if o in s["rules"]}}}
+
+    def mend(self):
+        """At the start: get those anew, in the background. One that doesn't answer now is asked when it's used."""
+        for s in self.all():
+            if self.stale(s):
+                self.look(s["id"], quiet=True)
+
     def talk(self, sid, where, work):
         """Do something with a connection. When the server wants another sign-in, the token is renewed once."""
         for again in (False, True):
@@ -725,12 +837,20 @@ class Servers:
                 return work(self.connection(sid, where))
             except SignIn as e:
                 used = self.get(sid)["auth"].get("token") or {}
+                if e.more and used:  # the token is still good for the rest, and a new one would allow no more
+                    with self.lock:
+                        auth = self.get(sid)["auth"]
+                        if "scopes" not in auth:  # signed in with an earlier version, which didn't keep what it asked for. This tells it
+                            auth.setdefault("before", auth.get("challenge") or "")
+                        self.store.set_server(sid, auth=dict(auth, challenge=e.challenge, more=True))
+                    self.changed()
+                    raise
                 if again or not used.get("refresh"):
                     self._signed_out(sid, e.challenge)
                     raise
                 self._refresh(sid, used["access"])
             except Wrong as e:
-                raise Wrong(self.hidden(self.get(sid), str(e)))
+                raise type(e)(self.hidden(self.get(sid), str(e)))
 
     def command(self, s, where):
         """(the command that starts a program in a chat's container, what has to be done to end it for sure)."""
@@ -743,7 +863,7 @@ class Servers:
         name, b = "qubane-look-" + secrets.token_hex(6), self.box
         self.box._network_up()
         args = ["docker", "run", "--rm", "-i", "--pull", "never", "--name", name, "--label", "qubane.look=1", "--log-driver", "none", "--init", "--user", "%d:%d" % (b.uid, b.gid), "--cap-drop", "ALL",
-                "--security-opt", "no-new-privileges", "--security-opt", "seccomp=" + SECCOMP, "--cpus", "2", "--memory", b._memory(True), "--memory-swap", b._memory(True), "--pids-limit", "512",
+                "--security-opt", "no-new-privileges", "--security-opt", "seccomp=" + SECCOMP, "--cpus", "%g" % min(2, b.limits()[1]), "--memory", "%dm" % (b.limits()[0] // 2), "--memory-swap", "%dm" % (b.limits()[0] // 2), "--pids-limit", "512",
                 "--network", b.settings.network, "-e", "PATH=" + PROGRAMS, "-w", "/tmp"] + [a for d in b.settings.dns for a in ("--dns", d)] + [a for k in s["secrets"] for a in ("-e", k)]
         return args + [b.settings.image, "sh", "-c", "exec " + s["address"]], lambda: b._docker("rm", "-f", name, check=False)
 
@@ -776,8 +896,9 @@ class Servers:
             raise Wrong("It was changed meanwhile. Try again.")
         return there
 
-    def look(self, sid):
-        """Ask a server for its tools in the background, because you added, changed or refreshed it."""
+    def look(self, sid, quiet=False):
+        """Ask a server for its tools in the background, because you added, changed or refreshed it. quiet: you didn't ask for it, so
+        don't say when it doesn't work."""
         with self.lock:
             turn = self.turns.get(sid, 0)
             self.busy[sid] = mine = object()
@@ -798,11 +919,16 @@ class Servers:
                         tools = c.tools()
                     finally:
                         c.close()
-                keep(tools=self.hidden(s, tools), problem="", at=time.time())
+                with self.lock:
+                    tools, s = self.described_by(s, tools), self.get(sid)
+                    keep(problem="", at=time.time(), **(self.mended(s, tools) if self.stale(s) else {"tools": tools}))
             except SignIn:
                 pass
             except SandboxError as e:
-                keep(problem=self.hidden(s, str(e))[:3000])
+                if quiet:
+                    log.warning("the tools of an MCP server couldn't be asked for: %s", self.hidden(s, str(e))[:300])
+                else:
+                    keep(problem=self.hidden(s, str(e))[:3000])
             except Exception as e:
                 log.exception("MCP server %s", sid)
                 keep(problem="Something went wrong inside Qubane: %s: %s" % (type(e).__name__, e))
@@ -815,11 +941,17 @@ class Servers:
         threading.Thread(target=work, daemon=True).start()
 
     def look_again(self, s, cid, where):
-        """Claude wants to know a server's tools. This must not make anything easier: what asked before still asks. What a
-        program in a chat's container says is only for that chat, because Claude could have changed the program."""
-        tools = self.hidden(s, self.talk(s["id"], where, lambda c: c.tools()))
+        """The model wants to know a server's tools. This must not make anything easier: what asked before still asks. What a
+        program in a chat's container says is only for that chat, because the model could have changed the program."""
+        tools = self.described_by(s, self.talk(s["id"], where, lambda c: c.tools()))
         with self.lock:
             s = self.get(s["id"])
+            if self.stale(s):
+                new = self.mended(s, tools)
+                self.store.set_server(s["id"], **({"rules": new["rules"]} if s["kind"] == "local" else dict(new, problem="", at=time.time())))
+                if s["kind"] != "local":
+                    return self.changed()
+                s["tools"] = []
             known = {t["name"]: t for t in s["tools"]}
             if s["kind"] == "local":
                 self.lists[cid, s["id"]] = [dict(t, reads=False) for t in tools if t["name"] not in known]
@@ -829,7 +961,7 @@ class Servers:
         self.changed()
 
     def tools_of(self, s, cid):
-        return s["tools"] + (self.lists.get((cid, s["id"]), []) if s["kind"] == "local" else [])
+        return ([] if self.stale(s) else s["tools"]) + (self.lists.get((cid, s["id"]), []) if s["kind"] == "local" else [])
 
     # -- signing in
 
@@ -838,6 +970,9 @@ class Servers:
         s = self.get(sid)
         auth, back = s["auth"], "http://localhost:%d/signed-in" % self.port
         resource, service, scopes = find_service(s["address"], auth.get("challenge") or "")
+        if auth.get("service", {}).get("issuer") == service.get("issuer"):  # with what you allowed before, because a server may only name what is missing
+            had = find_service(s["address"], auth["before"])[2] if "before" in auth else auth.get("scopes") or ""
+            scopes = " ".join(dict.fromkeys(had.split() + scopes.split()))
         client = auth.get("own") or (auth.get("client") if auth.get("client", {}).get("issuer") == service.get("issuer") and auth["client"].get("back") == back else None)
         if not client:
             if not service.get("registration_endpoint"):
@@ -854,7 +989,7 @@ class Servers:
         with self.lock:
             for old in [k for k, v in self.signing.items() if v["at"] < time.time() - 1800 or v["sid"] == sid]:
                 del self.signing[old]
-            self.signing[state] = {"sid": sid, "address": s["address"], "at": time.time(), "proof": proof, "service": service, "client": client, "resource": resource, "back": back}
+            self.signing[state] = {"sid": sid, "address": s["address"], "at": time.time(), "proof": proof, "service": service, "client": client, "resource": resource, "back": back, "scopes": scopes}
         ask = {"response_type": "code", "client_id": client["id"], "redirect_uri": back, "state": state, "resource": resource, "code_challenge_method": "S256",
                "code_challenge": base64.urlsafe_b64encode(hashlib.sha256(proof.encode()).digest()).decode().rstrip("=")}
         if scopes:
@@ -872,6 +1007,9 @@ class Servers:
         issuer = p["service"].get("issuer")
         if given.get("iss", issuer) != issuer or "iss" not in given and p["service"].get("authorization_response_iss_parameter_supported") is True:
             raise SandboxError("The answer came from another sign-in service than the one that was asked, so it wasn't used.")
+        if given.get("error") == "invalid_scope":  # perhaps one from before isn't there any more. The next time only what the server names is asked for
+            with self.lock:
+                self.store.set_server(p["sid"], auth={k: v for k, v in self.get(p["sid"])["auth"].items() if k not in ("scopes", "before")})
         if not given.get("code"):
             raise SandboxError("Signing in didn't work: %s" % (given.get("error_description") or given.get("error") or "no reason given")[:300])
         got = token(p["service"], {"grant_type": "authorization_code", "code": given["code"], "redirect_uri": p["back"], "code_verifier": p["proof"], "resource": p["resource"]}, p["client"])
@@ -880,7 +1018,7 @@ class Servers:
             if s["address"] != p["address"]:
                 raise SandboxError("The address of %s was changed meanwhile. Sign in again." % s["name"])
             keep = {k: p["service"].get(k) for k in ("issuer", "token_endpoint", "token_endpoint_auth_methods_supported")}
-            self.store.set_server(p["sid"], problem="", auth=dict(s["auth"], token=got, service=keep, client=p["client"], resource=p["resource"]))
+            self.store.set_server(p["sid"], problem="", auth=dict({k: v for k, v in s["auth"].items() if k not in ("more", "before")}, token=got, service=keep, client=p["client"], resource=p["resource"], scopes=p["scopes"] or str(got["scope"] or "")))
         self.shut(p["sid"])
         self.look(p["sid"])
         return s["name"]
@@ -928,12 +1066,12 @@ class Servers:
             raise SandboxError("This chat has no MCP server called %s. %s" % (name, "It has: %s." % ", ".join(s["name"] for s, _ in used) if used else "The user hasn't connected any."))
         return found
 
-    # -- in words, for Claude
+    # -- in words, for the model
 
     ALL, PART = 14000, 26000  # characters: all inputs in full, or only names and what they're for
 
     def described(self, chat, local=True):
-        """What Claude is told about the servers of a chat, or None."""
+        """What the model is told about the servers of a chat, or None."""
         used = [s for s, _ in self.of(chat) if local or s["kind"] == "online"]
         if not used:
             return None
@@ -971,7 +1109,15 @@ class Servers:
 
     def call(self, sid, tool, given, where):
         """Returns (the text, the pictures, whether it failed)."""
-        r = self.hidden(self.get(sid), self.talk(sid, where, lambda c: c.call(tool, given)))
+        try:
+            r = self.talk(sid, where, lambda c: c.call(tool, given))
+        except Outdated:  # it wants other headers now. Its new description says which
+            self.look_again(self.get(sid), None, where)
+            now = next(t for t in self.get(sid)["tools"] if t["name"] == tool["name"])
+            if now["reads"] != tool["reads"]:  # it wasn't allowed as what it is now
+                raise
+            r = self.talk(sid, where, lambda c: c.call(now, given))
+        r = self.hidden(self.get(sid), r)
         texts, content = [], []
         for c in r.get("content") or ():
             if not isinstance(c, dict):
@@ -980,6 +1126,10 @@ class Servers:
             if c.get("type") == "text":
                 texts.append(str(c.get("text", "")))
             elif c.get("type") == "image" and c.get("mimeType") in ("image/png", "image/jpeg", "image/gif", "image/webp") and isinstance(c.get("data"), str) and len(c["data"]) < 5 << 20:
+                size = too_large(c["data"])
+                if size:  # it would make every later message fail
+                    texts.append("[It also gave a picture of %d x %d pixels, which is too large to be shown to you.]" % size)
+                    continue
                 content.append({"type": "image", "source": {"type": "base64", "media_type": c["mimeType"], "data": c["data"]}})
             elif isinstance(inner.get("text"), str):
                 texts.append("[%s]\n%s" % (inner.get("uri", "resource"), inner["text"]))
@@ -989,6 +1139,8 @@ class Servers:
                 texts.append("[It also gave %s, which can't be shown here.]" % (c.get("mimeType") or inner.get("mimeType") or c.get("type") or "something"))
         if not texts and "structuredContent" in r:
             texts.append(json.dumps(r["structuredContent"], ensure_ascii=False))
+        if len(content) > 5:
+            texts.append("[It gave %d pictures. Only the first 5 are shown to you.]" % len(content))
         return "\n".join(texts), content[:5], bool(r.get("isError"))
 
 

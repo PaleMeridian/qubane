@@ -1,6 +1,6 @@
 """The sandbox core: containers, disks, shared folders and running things inside them.
 
-Everything Claude does goes through run(), read_file(), write_file() and install_packages(), which
+Everything the model does goes through run(), read_file(), write_file() and install_packages(), which
 act inside the container. Nothing here opens a chat's files from outside, so a link planted in a
 workspace can't lead to a file of yours.
 
@@ -15,17 +15,19 @@ import fcntl
 import json
 import logging
 import os
+import platform
 import re
 import secrets
 import selectors
 import shutil
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 
 from . import inside, paths, places
-from .review import Reviews
+from .review import Reviews, look
 from .store import Store
 
 log = logging.getLogger("qubane")
@@ -35,11 +37,47 @@ GPU, GPU_FILES = "/dev/dxg", "/usr/lib/wsl"  # how WSL offers the PC's graphics 
 PARENT = "/home/parent"  # where a subagent finds the chat's home folder, with what was installed there by pip and npm
 PROGRAMS = "/home/agent/.local/bin:/home/agent/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 CAPS = ("CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID")  # what installing packages needs
-# Claude can put programs in its home folder, which comes first in its own PATH. Qubane's own commands use this one.
+# The model can put programs in its home folder, which comes first in its own PATH. Qubane's own commands use this one.
 SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 SECCOMP = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "seccomp.json")
 HUBS = "/run/qubane"
+# Every file in a folder with what tells whether it's still the same, for "comm". Not whether it's newer than something: the clock can be set.
+LISTED = r"(find . -ignore_readdir_race -type d ! \( -readable -executable \) -prune -o ! -type d -printf '%i %s %T@ %C@ %p\0' || exit 3) | LC_ALL=C sort -z"
+# The same list for a subagent that 1.0.0 began: then there was a file from the moment it began, and the names of its files.
+EARLIER = r"""set -o pipefail; rm -f /tmp/.qubane-before; [ -e /home/agent/.qubane-listed ] || [ ! -e /home/agent/.qubane-start ] || { %s &&
+(find . ! -type d || true) | LC_ALL=C sort | LC_ALL=C comm -13 - /home/agent/.qubane-files | sed 's/^/0 0 0 0 /' | tr '\n' '\0'; } > /tmp/.qubane-before""" % LISTED.replace("-printf", "! -cnewer /home/agent/.qubane-start -printf")
+BITS32 = platform.machine() == "x86_64"  # elsewhere there are none, or they are allowed anyway
 SETUP = "4"  # raise this when containers have to be made differently: older ones are then replaced
+
+
+# Is each of these packages installed, or one that stands for it, such as libasound2t64 for libasound2?
+THERE = (r"""for p; do n="${p%:i386}"; dpkg -s -- "$p" >/dev/null 2>&1 || dpkg-query -W -f '${db:Status-Status}, ${Provides},\n' | grep '^installed' | """
+         r"""grep -qF -e ", $n," -e ", $n (" || { echo "$p is not installed"; exit 1; }; done""")
+BLOCKED32 = ("32-bit programs are blocked in this container. The user can allow them in the chat's information, at the top of the chat. "
+             "Without that, qemu-i386 from the package qemu-user can run them, but slowly.")
+
+
+def some(names, count):
+    """Names of files for the model, quoted. They aren't all there when there are many."""
+    return [json.dumps(n, ensure_ascii=False) for n in names] + (["%d more" % (count - len(names))] if count > len(names) else [])
+
+
+def machine():
+    """The memory in MB and the cores that this Linux has. On Windows, WSL gets a part of the PC's."""
+    total = 8192
+    with contextlib.suppress(OSError, ValueError, StopIteration), open("/proc/meminfo") as f:
+        total = int(next(line for line in f if line.startswith("MemTotal:")).split()[1]) // 1024
+    return total, os.cpu_count() or 1
+
+
+def automatic():
+    """What a chat gets on this PC without a setting."""
+    total, cores = machine()
+    return {"memory_gb": min(8, total * 3 / 4096), "cpus": min(4, cores), "agents_at_once": min(4, max(1, round(total / 2048)))}
+
+
+def agents_at_once(settings):
+    return settings.agents_at_once or automatic()["agents_at_once"]
 
 
 def gpu_here():
@@ -52,7 +90,7 @@ GONE = "%s isn't there any more: it was deleted, moved or renamed. So /shared/%s
 
 def run_limited(args, stdin, timeout, most):
     """Like subprocess.run, but ends the program when it gives more than it should. Programs in a container run as the
-    same user as Claude's, so others there could write into their output and fill Qubane's memory."""
+    same user as the model's, so others there could write into their output and fill Qubane's memory."""
     proc = subprocess.Popen(args, stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     parts, over = {}, []
 
@@ -104,6 +142,7 @@ class NeedsConfirmation(SandboxError):
 
 class Sandbox:
     def __init__(self, settings):
+        self.counted = {}  # where Linux counts the memory of each running container
         self.settings = settings
         self.store = Store(settings.data)
         self.uid, self.gid = os.getuid(), os.getgid()
@@ -131,31 +170,27 @@ class Sandbox:
             raise SandboxError("Docker: " + (r.stderr.decode(errors="replace").strip() or "exit code %d" % r.returncode))
         return r
 
-    def _ask_root(self, *args, stdin=None, timeout=180):
-        """Like _root(), for commands that give something back."""
+    def _ask_root(self, *args, stdin=b"", timeout=180, busy_ok=False):
+        """Ask the root helper, and get what it gives back. When something is still in use, this raises, or returns None with busy_ok."""
         try:
-            r = subprocess.run(["sudo", "-n", self.settings.helper, *map(str, args)], input=stdin or b"", capture_output=True, timeout=timeout)
+            r = subprocess.run(["sudo", "-n", self.settings.helper, *map(str, args)], input=stdin, capture_output=True, timeout=timeout)
         except (OSError, ValueError, subprocess.TimeoutExpired) as e:
             raise SandboxError("Qubane's helper could not finish %s: %s" % (args[0], e))
+        said = r.stderr.decode(errors="replace").strip()
+        if r.returncode == BUSY and busy_ok:
+            return None
         if r.returncode:
-            raise SandboxError("%s: %s" % (args[0], r.stderr.decode(errors="replace").strip() or "exit code %d" % r.returncode))
+            if "password" in said or "authentication" in said or "command not found" in said:
+                said += "\nQubane's helper isn't set up. Run install.sh again."
+            raise SandboxError("%s: %s" % (args[0], said or "exit code %d" % r.returncode))
+        said = "\n".join(line for line in said.splitlines() if line.strip() and not line.startswith("sudo: "))  # some systems have sudo say something each time
+        if said:  # it worked, but not all of it
+            log.warning("%s %s: %s", args[0], args[1] if len(args) > 1 else "", said)
         return r.stdout
 
-    def _root(self, *args, busy_ok=False, timeout=180):
-        """Ask the root helper. When something is still in use, this raises, or returns False with busy_ok."""
-        try:
-            r = subprocess.run(["sudo", "-n", self.settings.helper, *map(str, args)], stdin=subprocess.DEVNULL,
-                               capture_output=True, text=True, errors="replace", timeout=timeout)
-        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
-            raise SandboxError("Qubane's helper could not finish %s: %s" % (args[0], e))
-        if r.returncode == BUSY and busy_ok:
-            return False
-        if r.returncode:
-            text = (r.stderr or r.stdout).strip() or "exit code %d" % r.returncode
-            if "password" in text or "authentication" in text or "command not found" in text:
-                text += "\nQubane's helper isn't set up. Run install.sh again."
-            raise SandboxError("%s: %s" % (args[0], text))
-        return True
+    def _root(self, *args, **options):
+        """The same, when only whether it worked matters: False when something is still in use."""
+        return self._ask_root(*args, **options) is not None
 
     @contextlib.contextmanager
     def _lock(self, name, shared=False, wait=True):
@@ -196,16 +231,63 @@ class Sandbox:
 
     def _current(self, cid):
         """Like _status(), after removing a container that has to be made again: one that an older version of Qubane made,
-        which can't see or change what is shared with it, or one made before the graphics card was given or taken."""
+        which can't see or change what is shared with it, or one made before the graphics card or 32-bit programs were allowed or not."""
         status = self._status(cid)
         if status:
-            made = self._docker("container", "inspect", "-f", '{{index .Config.Labels "qubane.setup"}} {{index .Config.Labels "qubane.gpu"}}', self.container(cid)).stdout.decode().split()
-            if made[:1] != [SETUP] or made[1:] != (["1"] if self._gpu(cid) else []):
+            memory, cpus, *made = self._docker("container", "inspect", "-f", '{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}} {{index .Config.Labels "qubane.setup"}} gpu={{index .Config.Labels "qubane.gpu"}} 32={{index .Config.Labels "qubane.32"}}', self.container(cid)).stdout.decode().split()
+            if made != [SETUP, "gpu=" + "1" * self._gpu(cid), "32=" + "1" * self.bits32(cid)]:
                 self._stop(cid)
                 self._keep_packages(cid)
                 self._remove_container(cid)
                 return None
+            self._fit(cid, status == "running", int(memory), int(cpus))
         return status
+
+    def _fit(self, cid, running, memory, cpus):
+        """Give a container that is there the limits it should have now. Memory is only taken away while it doesn't run, or what runs would be killed."""
+        want, cores = self.limits(cid)
+        want = max(want << 20, memory) if running else want << 20
+        if memory and cpus and (want, round(cores * 1e9)) != (memory, cpus):  # 0: this Linux can't limit it
+            r = self._docker("update", "--cpus", "%g" % cores, "--memory", str(want), "--memory-swap", str(want), self.container(cid), check=False)
+            if r.returncode:
+                log.warning("the limits of chat %s: %s", cid, r.stderr.decode(errors="replace").strip())
+
+    def fit(self, cid):
+        """The same at once, for the chat and its subagents."""
+        for one in [cid] + self.store.children(cid):
+            with self._lock(one):
+                if self._status(one) == "running":
+                    self._current(one)
+                if one == cid and os.path.ismount(self._dir(cid, "workspace")):
+                    self._disk_up(cid, "workspace")
+
+    def in_use(self, cid):
+        """The memory that the running container uses, in MB."""
+        numbers = self._told_of_memory(cid)
+        return round(max(0, numbers["used"] - numbers["cache"]) / 1048576) if numbers else None
+
+    def _told_of_memory(self, cid):
+        """What Linux counts for the running container: memory in use, and how often a program was killed because there was none left."""
+        for again in (False, True):
+            try:
+                if again or cid not in self.counted:
+                    pid = int(self._docker("container", "inspect", "-f", "{{.State.Pid}}", self.container(cid)).stdout)
+                    with open("/proc/%d/cgroup" % pid) as f:
+                        places = dict(line.rstrip("\n").split(":", 2)[1:] for line in f)
+                    old = next((p for names, p in places.items() if "memory" in names.split(",")), None)
+                    self.counted[cid] = "/sys/fs/cgroup" + ("/memory" + old if old else places[""]), bool(old)
+                place, old = self.counted[cid]
+
+                def read(name):
+                    with open("%s/%s" % (place, name)) as f:
+                        return f.read()
+                events = dict(line.split() for line in read("memory.oom_control" if old else "memory.events").splitlines())
+                stat = dict(line.split() for line in read("memory.stat").splitlines())
+                return {"used": int(read("memory.usage_in_bytes" if old else "memory.current")), "cache": int(stat["total_inactive_file" if old else "inactive_file"]),
+                        "killed": int(events["oom_kill"]), "limit": None if old else int(events["oom"])}
+            except (SandboxError, OSError, ValueError, KeyError):
+                self.counted.pop(cid, None)
+        return None
 
     def _gpu(self, cid):
         return bool(self.chat(cid)["gpu"]) and gpu_here()
@@ -214,9 +296,36 @@ class Sandbox:
         """Give the chat the graphics card, or take it back. That needs a new container, made at the next start."""
         if on and not gpu_here():
             raise SandboxError("WSL doesn't offer a graphics card here: %s is missing. Install the newest driver for it in Windows, and then run: wsl --update" % GPU)
+        self._switch(cid, gpu=int(bool(on)))
+
+    def _switch(self, cid, **values):
         with self._lock(cid):
-            self.store.update(cid, gpu=int(bool(on)))
+            self.store.update(cid, **values)
             self._current(cid)  # removes it, so the new one is made at the next use
+
+    def bits32(self, cid):
+        """Can 32-bit programs run in this chat's container? Its subagents go along with it."""
+        chat = self.chat(cid)
+        while chat["parent"]:
+            chat = self.chat(chat["parent"])
+        return bool(chat["bits32"]) and BITS32
+
+    def set_bits32(self, cid, on):
+        if on and not BITS32:
+            raise SandboxError("This only works on PCs with an Intel or AMD processor.")
+        self._switch(cid, bits32=int(bool(on)))
+
+    def _rules(self, cid):
+        """The list of what programs may ask of Linux. Docker wants it as a file."""
+        if not self.bits32(cid):
+            return SECCOMP
+        with open(SECCOMP, encoding="utf-8") as f:
+            rules = json.load(f)
+        next(a for a in rules["archMap"] if a["architecture"] == "SCMP_ARCH_X86_64")["subArchitectures"] = ["SCMP_ARCH_X86"]
+        fd, name = tempfile.mkstemp(dir=self._dir(cid), prefix="seccomp-")
+        with open(fd, "w", encoding="utf-8") as f:
+            json.dump(rules, f)
+        return name
 
     def offline(self, cid):
         """Is the internet off for this chat? Its subagents go along with it."""
@@ -304,7 +413,7 @@ class Sandbox:
                     self.store.update(cid, used=time.time())
 
     def _exec(self, cid, *command, root=False, cwd="/", env=(), **options):
-        """Run one of Qubane's own commands in the container, never a program Claude put there."""
+        """Run one of Qubane's own commands in the container, never a program the model put there."""
         args = ["exec", "-w", cwd, "-e", "PATH=" + SAFE_PATH]
         for e in env:
             args += ["-e", e]
@@ -327,33 +436,61 @@ class Sandbox:
 
     def _carry(self, source, target, pack, unpack):
         """Copy files from one container to another. Both ends are inside a container, so no link in them leads anywhere."""
-        side = lambda cid, *command: ["docker", "exec", "-i", "-w", "/workspace", "-e", "PATH=" + SAFE_PATH, self.container(cid), "/bin/sh", "-c", *command]
-        with subprocess.Popen(side(source, *pack), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as a:
-            b = subprocess.run(side(target, *unpack), stdin=a.stdout, capture_output=True, timeout=1800)
-        if b.returncode:
-            raise SandboxError("The files could not be copied: " + b.stderr.decode(errors="replace").strip()[-300:])
+        side = lambda cid, *command: ["docker", "exec", "-i", "-w", "/workspace", "-e", "PATH=" + SAFE_PATH, self.container(cid), "/bin/bash", "-c", *command]
+        with tempfile.TemporaryFile() as said:
+            with subprocess.Popen(side(source, *pack), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=said) as a:
+                b = subprocess.run(side(target, *unpack), stdin=a.stdout, capture_output=True, timeout=1800)
+            said.seek(0)
+            wrong = b.stderr if b.returncode else said.read() if a.returncode else None
+        if wrong is not None:
+            raise SandboxError("The files could not be copied: " + wrong.decode(errors="replace").strip()[-300:])
 
-    def give_copy(self, parent, child):
-        """A subagent with files of its own starts with a copy of the chat's workspace, without what earlier ones gave back."""
+    def find(self, cid, paths):
+        """The full paths of files and folders that a subagent is to get."""
+        self.start(cid)
+        r = self._python(cid, inside.FIND, *paths, check=False)
+        if r.returncode:
+            raise SandboxError(r.stderr.decode(errors="replace").strip()[-300:] or "The files could not be found.")
+        return json.loads(r.stdout)
+
+    @staticmethod
+    def copied_to(path):
+        """Where a picked file is for the subagent. What isn't from the workspace keeps its whole path in there."""
+        return path if path == "/workspace" or path.startswith("/workspace/") else "/workspace" + path
+
+    def give_copy(self, parent, child, files=None):
+        """A subagent with files of its own starts with a copy of the chat's workspace, without what earlier ones gave back, or with only these files."""
         self.start(parent)
         self.start(child)
-        self._carry(parent, child, ["tar -cf - --exclude=./agents ."], ["tar -xf - && find . ! -type d | LC_ALL=C sort > /home/agent/.qubane-files && touch /home/agent/.qubane-start"])
+        if files is not None:
+            return self._carry(parent, child, ['tar -C / --ignore-failed-read -cf - -- "$@" || [ $? = 1 ]', "sh", *(f[1:] for f in files)],
+                               ["set -o pipefail; tar -xf - --transform='s,^workspace\\(/\\|$\\),./,S' && " + LISTED + " > /home/agent/.qubane-listed"])
+        self._carry(parent, child, ["tar -cf - --exclude=./agents . || true"], ["set -o pipefail; tar -xf - && " + LISTED + " > /home/agent/.qubane-listed"])  # what can't be read stays with the chat
 
     def take_back(self, child, parent, name):
-        """What it made or changed goes to /workspace/agents/<name>. Returns that folder, or None when there is nothing, and
-        the names of files it deleted."""
+        """What it made or changed goes to /workspace/agents/<name>. Returns that folder, or None when there is nothing, the names
+        of files it deleted, and those of files that it can't read itself, which stay with it. Each comes back only once. None for
+        the deleted ones when it isn't known what it began with. Then all its files come."""
         name = paths.safe_name(name)
         self.start(parent)
         self.start(child)
-        gone = self._exec(child, "/bin/sh", "-c", "find . ! -type d | LC_ALL=C sort | LC_ALL=C comm -13 - /home/agent/.qubane-files | head -c 100000", cwd="/workspace").stdout.decode(errors="replace").splitlines()
-        gone = [json.dumps(g[2:], ensure_ascii=False) for g in gone[:20]] + (["%d more" % (len(gone) - 20)] if len(gone) > 20 else [])
-        found = self._exec(child, "/bin/sh", "-c", "find . -cnewer /home/agent/.qubane-start ! -type d | head -c 1", cwd="/workspace").stdout
-        if not found:
-            return None, gone
-        where = self._exec(parent, "/bin/sh", "-c", 'mkdir -p /workspace/agents && n="$1"; i=2; while ! mkdir "/workspace/agents/$n" 2>/dev/null; do [ $i -lt 100 ] || exit 1; n="$1-$i"; i=$((i+1)); done; echo "/workspace/agents/$n"', "sh", name)
-        where = where.stdout.decode().strip()
-        self._carry(child, parent, ["find . -cnewer /home/agent/.qubane-start ! -type d -print0 | tar -cf - --null -T -"], ['tar -xf - -C "$1"', "sh", where])
-        return where, gone
+        self._exec(child, "/bin/bash", "-c", EARLIER, cwd="/workspace")
+        self._exec(child, "/bin/bash", "-c", "set -o pipefail; " + LISTED + " > /tmp/.qubane-now", cwd="/workspace")
+        made, gone, closed = json.loads(self._python(child, inside.MADE, cwd="/workspace").stdout)
+        where = None
+        if made:
+            try:
+                where = self._exec(parent, "/bin/bash", "-c", 'mkdir -p /workspace/agents && n="$1"; i=2; while ! e=$(mkdir "/workspace/agents/$n" 2>&1); do [ -e "/workspace/agents/$n" ] && [ $i -lt 100 ] || { echo "$e" >&2; exit 1; }; n="$1-$i"; i=$((i+1)); done; echo "/workspace/agents/$n"', "sh", name)
+                where = where.stdout.decode().strip()
+                self._carry(child, parent, ["tar -cf - --null -T /tmp/.qubane-made || [ $? = 1 ]"], ['tar -xf - -C "$1"', "sh", where])
+            except SandboxError as e:
+                if where:  # it's all tried again, so half of it would only be in the way
+                    self._exec(parent, "/bin/rm", "-rf", "--", where, check=False)
+                if re.search("No space left on device|: Wrote only ", str(e)):
+                    raise SandboxError("There is no space left in it. Delete what isn't needed there first.")
+                raise
+        self._exec(child, "/bin/sh", "-c", "cd /home/agent && cp /tmp/.qubane-next .qubane-new && mv .qubane-new .qubane-listed", check=False)  # its disk can be full
+        return where, gone and some(*gone), some(*closed)
 
     def drop_files(self, cid):
         """A subagent that is done: its container and disks go, its messages stay."""
@@ -410,7 +547,7 @@ class Sandbox:
                 self._check_free_space()
                 if chat["state"] != "new":
                     self.store.update(cid, files_lost=1)
-            if chat["parent"]:
+            if chat["parent"] and chat["mode"] != "picked":
                 self._disk_up(chat["parent"], "workspace")
                 self._disk_up(chat["parent"], "archive")
             for which in ("workspace", "temp") if chat["parent"] else ("workspace", "temp", "archive"):
@@ -428,13 +565,13 @@ class Sandbox:
             self._docker("start", self.container(cid))
         self.store.update(cid, used=time.time(), state="ready")
         synced = self._sync(cid)
-        if status is None and chat["parent"]:
+        if status is None and chat["parent"] and chat["mode"] != "picked":
             self._python(cid, inside.SEE_PACKAGES, PARENT, check=False)
         return {"new_container": status is None, "files_lost": bool(self.chat(cid)["files_lost"]), "packages_lost": self._packages_lost(cid, status is None),
                 "problems": list(synced["problems"].values()), "not_shared": synced["problems"]}
 
     def _packages_lost(self, cid, made_again):
-        """The packages Claude installed that aren't there any more, because the container and their image were deleted."""
+        """The packages the model installed that aren't there any more, because the container and their image were deleted."""
         chat = self.chat(cid)
         names = json.loads(chat["packages"] or "[]")
         if made_again and names and (chat["system"] == "changed" or not self._has_image(self._own_image(cid))):
@@ -442,10 +579,16 @@ class Sandbox:
             chat = self.chat(cid)
         return names if chat["system"] == "lost" else []
 
+    def _disk_size(self, cid, which):
+        """In MB. A subagent's workspace can be as large as that of its chat, because it may get a copy of that."""
+        chat = self.chat(cid)
+        own = self.chat(chat["parent"])["workspace_gb"] if chat["parent"] else chat["workspace_gb"]
+        return round(own * 1024) if which == "workspace" and own else getattr(self.settings, which + "_mb")
+
     def _disk_up(self, cid, which, fresh=False):
         """fresh: nothing uses the disk now, so this is the moment to enlarge it when the setting was raised."""
         os.makedirs(self._dir(cid), exist_ok=True)
-        size = getattr(self.settings, which + "_mb")
+        size = self._disk_size(cid, which)
         with contextlib.suppress(OSError):
             if fresh and os.path.getsize(self._dir(cid, which + ".img")) < size * 1048576:
                 self._root("disk-down", cid, which, busy_ok=True)  # open in Explorer: next time
@@ -495,12 +638,17 @@ class Sandbox:
         if not offline:
             self._docker("network", "connect", name, self.container(cid))
 
-    def _memory(self, small=False, most=None):
-        want = int((most or self.settings.memory_gb) * 1024) // (2 if small else 1)
-        with contextlib.suppress(OSError, ValueError, StopIteration), open("/proc/meminfo") as f:
-            total = int(next(line for line in f if line.startswith("MemTotal:")).split()[1]) // 1024
-            want = min(want, total * 3 // 4)
-        return "%dm" % want
+    def limits(self, cid=None):
+        """The memory in MB and the cores for this chat's container, or for one like that of a chat. A subagent gets half of what its chat has."""
+        chat = self.chat(cid) if cid else {"parent": None, "memory_gb": 0, "cpus": 0}
+        own, part = self.chat(chat["parent"]) if chat["parent"] else chat, 2 if chat["parent"] else 1
+        (total, cores), usual = machine(), automatic()
+        memory, cpus = (own[name] or getattr(self.settings, name) or usual[name] for name in ("memory_gb", "cpus"))
+        return int(min(memory * 1024, total)) // part, round(max(0.5, min(cpus, cores) / part), 2)
+
+    def browser_memory(self):
+        total = machine()[0]
+        return "%dm" % (min(self.settings.browser_gb * 1024, total) if self.settings.browser_gb else min(3072, max(1024, total * 3 // 8)))
 
     def _create_container(self, cid):
         s, chat = self.settings, self.chat(cid)
@@ -512,19 +660,19 @@ class Sandbox:
             raise SandboxError("Qubane is still getting %s. Try it again in a moment." % self.images.text("base"))
         disk, temp, archive = self._dir(cid, "workspace"), self._dir(cid, "temp"), self._dir(chat["parent"] or cid, "archive")
         work = "%s/files" % (self._dir(chat["parent"], "workspace") if chat["mode"] == "read" else disk)
-        small = bool(chat["parent"])  # several subagents and the chat itself have to fit
+        (memory, cpus), rules = self.limits(cid), self._rules(cid)
         args = ["create", "--name", self.container(cid), "--label", "qubane.chat=" + cid, "--label", "qubane.setup=" + SETUP, "--hostname", "qubane",
                 "--init", "--restart", "no", "--log-driver", "none", "--user", "%d:%d" % (self.uid, self.gid),
-                "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--security-opt", "seccomp=" + SECCOMP,
-                "--cpus", str(min(s.cpus / 2 if small else s.cpus, os.cpu_count() or 1)), "--memory", self._memory(small), "--memory-swap", self._memory(small),
+                "--label", "qubane.32=" + "1" * self.bits32(cid), "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--security-opt", "seccomp=" + rules,
+                "--cpus", "%g" % cpus, "--memory", "%dm" % memory, "--memory-swap", "%dm" % memory,
                 "--pids-limit", str(s.max_processes), "--network", s.network, "--tmpfs", "/run/lock:size=1m"]
         # --mount refuses to start when a folder is missing, where -v would quietly make a new, unlimited one.
         for source, target in ((work, "/workspace"), (disk + "/home", "/home/agent"), (temp + "/files", "/tmp"),
-                               (temp + "/files", "/var/tmp"), (archive + "/files", "/archive")):
+                               (temp + "/files", "/var/tmp"), *([] if chat["mode"] == "picked" else [(archive + "/files", "/archive")])):
             closed = chat["parent"] and (target == "/archive" or chat["mode"] == "read" and target == "/workspace")
             args += ["--mount", "type=bind,src=%s,dst=%s%s" % (source, target, ",readonly" if closed else "")]
         programs = PROGRAMS
-        if chat["parent"]:
+        if chat["parent"] and chat["mode"] != "picked":
             args += ["--mount", "type=bind,src=%s/home,dst=%s,readonly" % (self._dir(chat["parent"], "workspace"), PARENT)]
             programs += ":%s/.local/bin:%s/.npm-global/bin" % (PARENT, PARENT)
         if self._gpu(cid):
@@ -533,14 +681,19 @@ class Sandbox:
         else:
             args += ["--label", "qubane.gpu=", "--env", "LD_LIBRARY_PATH="]  # an image made from a container has what that one had
         args += ["--env", "PATH=" + programs]
-        args += ["--mount", "type=bind,src=%s,dst=/skills,readonly" % self.skills.folder(chat["parent"] or cid)]
+        if chat["mode"] != "picked":
+            args += ["--mount", "type=bind,src=%s,dst=/skills,readonly" % self.skills.folder(chat["parent"] or cid)]
         # /shared itself is read-only. Each folder that appears in it later has its own level.
         args += ["--mount", "type=bind,src=%s/%s/shared,dst=/shared,readonly,bind-recursive=writable,bind-propagation=rslave" % (HUBS, cid)]
         for cap in CAPS:
             args += ["--cap-add", cap]
         for server in s.dns:
             args += ["--dns", server]
-        self._docker(*args, image)
+        try:
+            self._docker(*args, image)
+        finally:
+            if rules != SECCOMP:
+                os.remove(rules)
 
     def _remove_container(self, cid):
         if self.browsers:
@@ -570,13 +723,17 @@ class Sandbox:
     def delete(self, cid, keep_archive=True):
         """Delete a chat, its container and its workspace, and those of its subagents. Anything in /archive is copied to a
         new folder in ~/qubane/archive first. Returns that folder, or None when there was nothing to keep."""
-        chat = self.chat(cid)
-        for child in self.store.children(cid):
-            self.delete(child, keep_archive=False)
-        kept = None
+        chat, kept, children = self.chat(cid), None, self.store.children(cid)
+        in_use = "Files of this chat are open in another program, such as Explorer or an editor. Close it, then delete the chat again."
         partial = os.path.join(self.settings.data, "archive", ".%s.partial" % cid)
         with self._lock(cid):
+            made = [c for c in children if os.path.exists(self._dir(c))]  # the others are done, or worked in this chat's container
+            for child in made:
+                with self._lock(child):
+                    self._stop(child)
             self._stop(cid)
+            if any(self._root("disk-down", cid, which, busy_ok=True) is False for which in ("workspace", "temp", "changes", "archive")):
+                raise SandboxError(in_use)  # before anything is deleted
             if os.path.exists(self._dir(cid, "archive.img")):
                 if keep_archive:
                     self._disk_up(cid, "archive")
@@ -586,11 +743,16 @@ class Sandbox:
                         raise SandboxError("The archive could not be copied, so nothing was deleted. %s" % e)
                 else:
                     self._root("archive-drop", cid)
+            for child in children:
+                if child in made:
+                    self.delete(child, keep_archive=False)
+                else:
+                    self.store.delete_chat(child)
+                    self._drop_locks(child)
             self._remove_container(cid)
             if self._root("purge", cid, busy_ok=True, timeout=3600) is False:
                 self._root("archive-drop", cid)
-                raise SandboxError("Files of this chat are open in another program, such as Explorer or an editor. "
-                                   "Close it, then delete the chat again.")
+                raise SandboxError(in_use)
             if os.path.isdir(partial):
                 if os.listdir(partial):
                     base = kept = os.path.join(self.settings.data, "archive", "%s-%s" % (paths.safe_name(chat["title"]), cid))
@@ -602,10 +764,13 @@ class Sandbox:
                     os.rmdir(partial)
             self._drop_image(cid)
             self.store.delete_chat(cid)
+        self._drop_locks(cid)
+        return kept
+
+    def _drop_locks(self, cid):
         for name in (cid, cid + ".busy", cid + ".install"):
             with contextlib.suppress(OSError):
                 os.remove(os.path.join(self.settings.data, "locks", name))
-        return kept
 
     def stop_idle(self, now=None, only=None):
         """Stop containers that weren't used for a while and have no command running. Returns their IDs."""
@@ -620,7 +785,7 @@ class Sandbox:
             if chat["used"] > limit or only and cid != only or self.browsers and self.browsers.in_use(cid):
                 continue
             if self.store.has_tasks(cid, once_before=(now or time.time()) + 86400):
-                continue  # Claude may be waiting for a program that runs in it
+                continue  # The model may be waiting for a program that runs in it
             with contextlib.suppress(SandboxError), self._lock(cid), self._lock(cid + ".busy", wait=False) as free:
                 if free and self.chat(cid)["used"] <= limit and self._status(cid) == "running":
                     self._stop(cid)
@@ -633,7 +798,7 @@ class Sandbox:
         One chat that can't be cleaned up doesn't hold up the others. Returns their IDs."""
         days, done = self.settings.expire_days, []
         limit = (now or time.time()) - days * 86400
-        for chat in self.store.chats() if days else ():
+        for chat in self.store.chats() if days else ():  # one that was used in the future, by a clock that was wrong, just stays
             cid = chat["id"]
             if chat["state"] != "ready" or chat["used"] > limit or only and cid != only:
                 continue
@@ -687,7 +852,7 @@ class Sandbox:
         parts = [p for p in path.split("/") if p]
         if ".." in parts or "." in parts:
             raise SandboxError("That isn't a folder.")
-        way = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC  # step by step: no link that Claude made leads out of it
+        way = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC  # step by step: no link that the model made leads out of it
         fd = None
         try:
             fd = os.open(self._dir(cid, which, "files"), way)
@@ -720,6 +885,8 @@ class Sandbox:
             if os.path.isdir(where) and os.path.ismount(where):
                 d = shutil.disk_usage(where)
                 out[which] = {"used_mb": round(d.used / 1048576, 1), "total_mb": round(d.total / 1048576, 1)}
+                with contextlib.suppress(OSError):
+                    out[which]["grows"] = os.path.getsize(where + ".img") < self._disk_size(cid, which) * 1048576
         out["system_packages_mb"] = round(self._system_size(cid), 1)
         return out
 
@@ -768,7 +935,7 @@ class Sandbox:
         self._disk_up(m[1], which)
         return self._dir(m[1], which, "files") + (m[3] or "").replace("\\", "/").rstrip("/")
 
-    def add_folder(self, cid, path, level="read", name=None, confirmed=False, asked_by_agent=False, seen=None):
+    def add_folder(self, cid, path, level="read", name=None, confirmed=False, seen=None):
         """Share a folder with a chat. Returns {"name", "path", "level", "where", "warnings"}. seen: the real folder that
         the person was shown. A chat that can change a folder above it could put a link in its place meanwhile."""
         self.chat(cid)
@@ -778,8 +945,6 @@ class Sandbox:
         other = look["kind"] == "linux" and paths.of_chat(look["path"], self.settings.data)
         if other and other[0] == cid:
             raise SandboxError("This is the chat's own %s. It has that already, as /%s." % (other[1], other[1]))
-        if look["risk"] == "broad" and asked_by_agent:
-            raise SandboxError("Only you can share this folder, by adding it yourself. " + look["reason"])
         if look["risk"] == "broad" and not confirmed:
             raise NeedsConfirmation(look["reason"], look["path"])
         if seen is not None and seen != look["path"]:
@@ -901,11 +1066,11 @@ class Sandbox:
                 problem = e
         waiting = len(self.store.base(cid, folder["name"]))
         if not waiting and problem and not confirmed:
-            raise NeedsConfirmation("Qubane couldn't look for changes of Claude there: %s If there are any that you haven't applied, they will be lost." % (str(problem).rstrip(". ") + "."))
+            raise NeedsConfirmation("Qubane couldn't look for changes of the model there: %s If there are any that you haven't applied, they will be lost." % (str(problem).rstrip(". ") + "."))
         if not waiting and not confirmed and self._commits(cid, folder):
-            raise NeedsConfirmation("Claude changed the git history there, such as with a commit, but only in its own copy. That will be lost.")
+            raise NeedsConfirmation("The model changed the git history there, such as with a commit, but only in its own copy. That will be lost.")
         if waiting and not confirmed:
-            raise NeedsConfirmation("Claude changed %d file%s there that you haven't applied. %s will be lost." % (waiting, "s"[:waiting != 1], "They" if waiting != 1 else "It"))
+            raise NeedsConfirmation("The model changed %d file%s there that you haven't applied. %s will be lost." % (waiting, "s"[:waiting != 1], "They" if waiting != 1 else "It"))
         self.store.set_base(cid, folder["name"], {})
 
     def _commits(self, cid, folder):
@@ -928,7 +1093,7 @@ class Sandbox:
             raise SandboxError("The changes could not be read: %s" % (getattr(e, "strerror", None) or e))
 
     def note_changes(self, cid):
-        """After Claude did something: {name: number of changed files} for the folders that are reviewed."""
+        """After the model did something: {name: number of changed files} for the folders that are reviewed."""
         out = {}
         for f in self.store.folders(cid):
             if f["level"] == "review":
@@ -963,7 +1128,7 @@ class Sandbox:
             results = self.reviews.apply(cid, folder, token, ids) if apply else {c["id"]: None for c in chosen}
             done = [part for c in chosen if results[c["id"]] is None for part in ([changes[n] for n in c["parts"]] if "parts" in c else [c])]
             drop = [c["path"] for c in done if not c.get("within")]
-            # In a folder that Claude made again, a missing file means a deleted one. So it's dropped as a whole, or not at all.
+            # In a folder that the model made again, a missing file means a deleted one. So it's dropped as a whole, or not at all.
             for home in {c["within"] for c in done if c.get("within")}:
                 inside_it = [c for c in changes if c.get("within") == home]
                 if all(c in done for c in inside_it):
@@ -981,7 +1146,7 @@ class Sandbox:
             return results
 
     def _put_back(self, cid, folder, changes, results):
-        """Files in a folder that Claude deleted and made again. They come back as copies."""
+        """Files in a folder that the model deleted and made again. They come back as copies."""
         if not changes:
             return
         self._start(cid)  # the lock is already ours
@@ -1003,13 +1168,16 @@ class Sandbox:
                 results[c["id"]] = str(e)
 
     def _drop(self, cid, folder, done, stamps, idle):
-        """Take changes out of Claude's layer, so it sees the real files again. Needs the folder for a moment: when a
-        program is using it, this waits until the next step. Only what you saw goes: what Claude wrote since then stays.
-        idle: what is in the layer without being a change."""
+        """Take changes out of the model's layer, so it sees the real files again. Needs the folder for a moment: when a
+        program is using it, this waits until the next step. Only what you saw goes: what the model wrote since then stays.
+        idle: what is in the layer without being a change. real: what the file was like then, to notice when you change it."""
         name = folder["name"]
         base = self.store.base(cid, name)
         left = [p for p in base if p not in done and not any(p.startswith(d + "/") for d in done)]
-        waiting = json.loads(folder.get("drops") or "[]") + [{"path": p, "seen": {q: s for q, s in stamps.items() if q == p or q.startswith(p + "/")}} for p in done] \
+        now = {}
+        with contextlib.suppress(OSError), self.reviews._real(dict(folder, chat=cid)) as real:
+            now = {p: {"real": look(real, p)} for p in done}
+        waiting = json.loads(folder.get("drops") or "[]") + [{**now.get(p, {}), "path": p, "seen": {q: s for q, s in stamps.items() if q == p or q.startswith(p + "/")}} for p in done] \
             + [{"path": p, "seen": {p: stamps[p]}} for p in idle if p in stamps]
         self.store.set_base(cid, name, {p: base[p] for p in left})
         self.store.set_drops(cid, name, waiting)
@@ -1019,7 +1187,7 @@ class Sandbox:
             self._root("hub-down", cid)
             self._run_drops(cid, name)
         if not json.loads(self._folder(cid, name)["drops"]):
-            with contextlib.suppress(SandboxError, OSError, ValueError, KeyError):  # what Claude wrote since then is still to be reviewed
+            with contextlib.suppress(SandboxError, OSError, ValueError, KeyError):  # what the model wrote since then is still to be reviewed
                 self.reviews.note(cid, folder)
 
     def _run_drops(self, cid, name):
@@ -1123,7 +1291,7 @@ class Sandbox:
         # Something still holds on to it. Stopping the container always lets go.
         self._docker("stop", "-t", "1", self.container(cid))
         if not self._root("detach", cid, name, busy_ok=True):
-            raise SandboxError("The folder is in use outside the container. The container was stopped, so Claude can't reach it.")
+            raise SandboxError("The folder is in use outside the container. The container was stopped, so the model can't reach it.")
         self._docker("start", self.container(cid))
         result["restarted"] = True
 
@@ -1132,7 +1300,7 @@ class Sandbox:
     def run(self, cid, command, cwd="/workspace", timeout=None, on_output=None, cancel=None):
         """Run a shell command. on_output(text) is called as output arrives; setting the cancel event stops it.
         If this is interrupted, or on_output raises, the command is stopped too.
-        Returns {"exit_code", "output", "omitted", "timed_out", "cancelled", "container_stopped", "problems"}."""
+        Returns {"exit_code", "output", "omitted", "timed_out", "cancelled", "container_stopped", "out_of_memory", "problems"}."""
         if "\0" in command or "\0" in cwd or not cwd.startswith("/"):
             raise SandboxError("That command or folder can't be used.")
         started = self.start(cid)
@@ -1145,10 +1313,20 @@ class Sandbox:
             script = command.encode()
             args += ["-i", self.container(cid), "/bin/sh", "-c", inside.KEEP, "sh", "/bin/bash", "-c", "IFS= read -r -d '' s; exec </dev/null; eval \"$s\""]
         with self.using(cid):
+            before = self._told_of_memory(cid)
             result = self._follow(cid, args, script, mark, timeout, on_output, cancel)
+            after = before and self._told_of_memory(cid)
+        result["out_of_memory"] = self._ran_out(cid, before, after) if after and after["killed"] > before["killed"] else ""
+        result["blocked"] = BLOCKED32 if BITS32 and not self.bits32(cid) and (result["exit_code"] == 159 or "Bad system call" in result["output"][-2000:]) else ""
         result["container_stopped"] = result["exit_code"] != 0 and self._status(cid) != "running"
         result["problems"] = started["problems"]
         return result
+
+    def _ran_out(self, cid, before, after):
+        memory = "%g GB" % round(self.limits(cid)[0] / 1024, 1)
+        if after["limit"] is not None and after["limit"] == before["limit"]:
+            return "This PC's Linux ran out of memory, so a program in the container was stopped. The container may use %s of the %g GB that Linux has." % (memory, round(machine()[0] / 1024, 1))
+        return "The container reached its limit of %s of memory, so a program in it was stopped. The user can raise the limit in the chat's information, at the top of the chat." % memory
 
     def _follow(self, cid, args, script, mark, timeout, on_output, cancel):
         keep = Output(self.settings.max_output_chars)
@@ -1217,17 +1395,24 @@ class Sandbox:
         r = self._python(cid, inside.STOP_RUN, mark, *(["running"] if only_running else []), root=root, check=False, timeout=20)
         return b"already finished" not in r.stdout
 
-    def read_file(self, cid, path, offset=0, limit=None, most_mb=None):
-        """The bytes of a file in the container. Without a limit, a file above max_file_mb is refused, never cut short."""
+    def end_left(self, cid, began):
+        """End commands that go on since Qubane crashed, from before this one began (as CLOCK_BOOTTIME has it): nobody hears of them any more, and the page says that they were stopped."""
+        with self._lock(cid + ".busy", wait=False) as free:  # else "qubane run" in a terminal may be using it
+            if free and self._status(cid) == "running":
+                for root in (False, True):
+                    for mark in self._python(cid, inside.RUNNING, began, root=root, check=False, timeout=20).stdout.decode(errors="replace").split():
+                        if re.fullmatch("[0-9a-f]{24}", mark):
+                            self._stop_run(cid, mark, root=root)
+
+    def read_file(self, cid, path, most_mb=None):
+        """The bytes of a file in the container. One above max_file_mb is refused, never cut short."""
         self.start(cid)
         most = (most_mb or self.settings.max_file_mb) * 1048576
-        if limit is not None and not 0 <= limit <= most or offset < 0:
-            raise SandboxError("At most %g MB can be read at once." % self.settings.max_file_mb)
-        r = self._python(cid, inside.READ, path, offset, most if limit is None else limit, cwd="/workspace", check=False, most=most + 100)
+        r = self._python(cid, inside.READ, path, most, cwd="/workspace", check=False, most=most + 100)
         if r.returncode:
             raise SandboxError(r.stderr.decode(errors="replace").strip() or "%s could not be read." % path)
         size, _, data = r.stdout.partition(b"\n")
-        if limit is None and int(size) > offset + len(data):
+        if int(size) > len(data):
             raise SandboxError("%s is %.1f MB, too large to read at once. Read it in parts." % (path, int(size) / 1048576))
         return data
 
@@ -1274,9 +1459,12 @@ class Sandbox:
     def install_packages(self, cid, names, cancel=None):
         """Install system packages as root inside the container. Returns the installer's output."""
         names = [n.strip() for n in names if n.strip()]
-        bad = [n for n in names if not re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", n)]
+        bad = [n for n in names if not re.fullmatch(r"[a-z0-9][a-z0-9+.-]+(:i386)?", n)]
         if bad or not names:
             raise SandboxError("Not a package name: %s" % (", ".join(bad) or "(none given)"))
+        more = any(n.endswith(":i386") for n in names)
+        if more and not self.bits32(cid):
+            raise SandboxError("32-bit programs are blocked in this container, so their packages would be of no use. The user can allow them in the chat's information, at the top of the chat.")
         self.start(cid)
         mark = secrets.token_hex(12)
         with self._lock(cid + ".install"), self._lock(cid + ".busy", shared=True):
@@ -1295,8 +1483,8 @@ class Sandbox:
                 threading.Thread(target=watch, daemon=True).start()
             try:
                 r = self._exec(cid, "/bin/sh", "-c",  # the first step finishes an install that was interrupted
-                               'dpkg --configure -a && apt-get update -qq && apt-get install -y -qq --no-install-recommends -- "$@" && '
-                               'apt-get clean && dpkg -s -- "$@" >/dev/null && echo qubane-installed', "sh", *names,
+                               'dpkg --configure -a && ' + "dpkg --add-architecture i386 && " * more + 'apt-get update -qq && apt-get install -y -qq --no-install-recommends -- "$@" && '
+                               'apt-get clean && ' + THERE + ' && echo qubane-installed', "sh", *names,
                                root=True, env=("DEBIAN_FRONTEND=noninteractive", "QUBANE_RUN=" + mark), check=False, timeout=900)
             except BaseException:
                 with contextlib.suppress(Exception):

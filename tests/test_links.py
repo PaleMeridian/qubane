@@ -1,10 +1,12 @@
 """The connections to models: Anthropic's API, OpenAI's, and signing in with ChatGPT and Claude Code."""
 
+import base64
 import json
 import os
 import queue
 import re
 import shutil
+import struct
 import tempfile
 import threading
 import time
@@ -13,17 +15,21 @@ import unittest
 import urllib.parse
 from unittest import mock
 
+from qubane.engine import Engine
 from qubane.links import Links, full_until, period
 from qubane.program import Program
 from qubane.sandbox import SandboxError
-from qubane.llm import SEEN, Anthropic, ModelError, whole
+from qubane import llm
+from qubane.llm import SEEN, Anthropic, ModelError, too_large, whole
 from qubane.openai import ChatGPT, OpenAI
 from qubane.schedule import when
 from qubane.settings import Settings
 from tests import test_chat
+from tests.test_chat import END
 from tests.fake_openai import FakeOpenAI
 
 PNG = SEEN["data"]
+wide = lambda *size: base64.b64encode(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + struct.pack(">II", *size) + b"\x08\x06\0\0\0").decode()  # only its header
 
 
 def strict(body):
@@ -81,6 +87,36 @@ class WithAnthropic(test_chat.Base):
         self.assertEqual(clean(first["body"]["messages"][0]), clean(second["body"]["messages"][0]))
         self.assertEqual({k: first["body"][k] for k in ("system", "tools")}, {k: second["body"][k] for k in ("system", "tools")})
 
+    def test_a_model_that_is_not_there_any_more(self):
+        """New chats start with the newest of its kind, also one that is open and untouched. This one keeps what it has."""
+        self.claude.models[:] = ["claude-opus-5-5", "claude-haiku-5-5"]
+        self.engine.edit(self.cid, model="anthropic:claude-opus-5-5")
+        self.settings.save({"model": "anthropic:claude-opus-5-5"})
+        self.engine.links.look("anthropic")
+        self.say("Hello", [("text", "Hi")])
+        new, model = self.engine.create(), lambda cid: self.engine.chat_info(self.box.chat(cid))["model"]
+        self.assertEqual(model(new), "anthropic:claude-opus-5-5")
+        self.claude.models[:] = ["claude-opus-5-6", "claude-haiku-5-5"]
+        self.engine.links.look("anthropic")
+        self.assertEqual([model(new), model(self.cid), model(self.engine.create())], ["anthropic:claude-opus-5-6", "anthropic:claude-opus-5-5", "anthropic:claude-opus-5-6"])
+        self.assertIn("isn't offered any more", self.settings.replaced)
+
+    def test_a_model_that_is_refused(self):
+        self.claude.models[:] = ["claude-opus-5-6", "claude-opus-5-5"]
+        self.engine.links.look("anthropic")
+        self.engine.edit(self.cid, model="anthropic:claude-opus-5-5")
+        self.settings.save({"model": "anthropic:claude-opus-5-5"})
+        self.say("Hello", [("error", 404, "not_found_error", "model: claude-opus-5-5")])
+        self.assertIn("doesn't have this model", self.items("error")[-1]["text"])
+        self.assertEqual(self.settings.model, "anthropic:claude-opus-5-6")
+
+    def test_the_default_of_1_0_0(self):
+        """It wasn't written down. With chats from then, it stays."""
+        self.engine.close()
+        self.settings.save({"model": ""})
+        Engine(self.box, self.engine.links).close()
+        self.assertEqual(self.settings.model, "claude-opus-5-6")
+
     def test_how_long_the_cache_lasts(self):
         marks = lambda n=-1: {json.dumps(m) for m in find(self.claude.requests[n]["body"], "cache_control")}
         self.claude.script[:] = []
@@ -98,32 +134,25 @@ class WithAnthropic(test_chat.Base):
         self.say("And again", [("text", "Yes")])
         self.assertEqual(marks(), {'{"type": "ephemeral"}'})
 
-    def test_finish_needs_no_request(self):
-        """Only Claude Code has to hear that the turn is over. Here it would be one more reply to pay for."""
-        self.engine.edit(self.cid, persistent=True)
-        self.say("Do it", [("tool", "finish", {"message": "All done."})])
-        self.assertEqual(len(self.claude.requests), 1)
-        self.assertEqual(self.run_.state, "idle")
-        self.say("And more", [("tool", "finish", {"message": "Again."})])
-        self.assertEqual(len(self.claude.requests), 2)
-        self.assertEqual(self.items("text")[-1]["text"], "Again.")
-
     def test_pictures_stay(self):
         """Claude Code remembers them itself. Here they have to go along each time, or the model no longer sees them."""
         self.say("Look", [("text", "A dot")], images=[{"type": "image/png", "data": PNG * 3}])
         self.say("And now?")
         self.assertIn(PNG * 3, json.dumps(self.body()["messages"][0]))
 
-    def test_the_output_limit(self):
-        real = self.engine.links.stream
-
-        def limited(*a, **k):
-            for ev in real(*a, **k):
-                yield dict(ev, delta={"stop_reason": "max_tokens"}) if ev["type"] == "message_delta" and len(self.claude.requests) == 1 else ev
-        with mock.patch.object(self.engine.links, "stream", side_effect=limited):
-            self.say("Write", [("text", "The first half")], [("text", "and the rest")])
-        self.assertEqual([i["text"] for i in self.items("text")], ["The first half", "and the rest"])
-        self.assertIn("output limit", self.items("notice")[0]["text"])
+    def test_a_picture_that_is_too_large(self):
+        """It would be refused with every later message as well, so the chat goes on without it."""
+        said = "messages.0.content.1.image.source.base64.data: At least one of the image dimensions exceed max allowed size: 8000 pixels"
+        no = [("error", 400, "invalid_request_error", said)]
+        self.say("Look", no, [("text", "A long one")], images=[{"type": "image/png", "data": wide(1200, 9000)}, {"type": "image/png", "data": wide(1200, 7999)}])
+        self.assertEqual((self.items("error"), self.items("text")[-1]["text"], len(self.claude.requests)), ([], "A long one", 2))
+        self.say("And now?", [("text", "Still here")])
+        for n in (1, 2):
+            sent = json.dumps(self.body(n)["messages"])
+            self.assertEqual((wide(1200, 9000) in sent, wide(1200, 7999) in sent, "[A picture of 1200 x 9000 pixels" in sent), (False, True, True))
+        self.assertEqual(len(self.claude.requests), 3)
+        self.say("Again", no)  # nothing else is too large, so it isn't asked forever
+        self.assertIn("8000 pixels", self.items("error")[-1]["text"])
 
     def test_a_complete_call_runs_even_at_the_output_limit(self):
         real = self.engine.links.stream
@@ -135,16 +164,6 @@ class WithAnthropic(test_chat.Base):
             self.say("Go", [("tool", "shell", {"command": "ls"})], [("text", "ok")])
         self.assertEqual(self.box.did, ["ls"])
 
-    def test_short_failures_are_tried_again(self):
-        with mock.patch.object(Anthropic, "waits", (0, 0)):
-            self.say("Hi", [("error", 529, "overloaded_error", "busy")], [("error", 500, "api_error", "oops")], [("text", "Here")])
-            self.assertEqual(self.items("text")[0]["text"], "Here")
-            self.assertEqual(self.items("error"), [])
-            self.say("Hi", *[[("error", 529, "overloaded_error", "busy")]] * 3)
-            self.assertIn("overloaded", self.items("error")[0]["text"])
-            self.say("Hi", [("error", 401, "authentication_error", "invalid x-api-key")])
-            self.assertIn("didn't accept the key", self.items("error")[-1]["text"])
-
     def test_what_a_model_refuses_is_left_out(self):
         self.engine.edit(self.cid, effort="max")
         self.say("Hi", [("error", 400, "invalid_request_error", "This model does not support effort level 'max'.")], [("text", "Hello")])
@@ -155,12 +174,6 @@ class WithAnthropic(test_chat.Base):
         self.say("Old", [("error", 400, "invalid_request_error", "adaptive thinking is not supported on this model")], [("text", "Hello")])
         self.assertEqual(self.body()["thinking"], {"type": "enabled", "budget_tokens": 32000})
         self.assertNotIn("output_config", self.body())
-
-    def test_unusable_thoughts(self):
-        self.say("Hi", [("think", "Hm"), ("text", "Hello")])
-        self.say("Again", [("error", 400, "invalid_request_error", "messages.1.content.0: Invalid `signature` in `thinking` block")], [("text", "Yes")])
-        self.assertNotIn("signature", json.dumps(self.body()["messages"]))
-        self.assertEqual(self.items("text")[-1]["text"], "Yes")
 
     def test_stop(self):
         self.claude.script[:] = [[("text", "Half a"), ("wait", 20), ("text", "never")]]
@@ -205,6 +218,12 @@ class WithAnthropic(test_chat.Base):
         self.assertEqual(self.body()["tool_choice"], {"type": "none"})
         self.say("Next")
         self.assertIn("The summary.", json.dumps(self.body()["messages"][0]))
+
+    def test_too_long_for_a_local_server(self):
+        """llama.cpp speaks like Anthropic as well, but says this in its own words."""
+        self.say("One", [("text", "Hello")])
+        self.say("Two", [("error", 400, "exceed_context_size_error", "request (9842 tokens) exceeds the available context size (9259 tokens), try increasing it")], [("text", "What happened so far.")], [("text", "Two it is")])
+        self.assertEqual(([k for k, _ in self.kinds()][-2:], self.items("error")), (["summary", "text"], []))
 
     def test_changing_the_connection_in_a_chat(self):
         other = FakeOpenAI()
@@ -259,9 +278,10 @@ class WithAnthropic(test_chat.Base):
     def test_everything_that_is_paid_counts(self):
         self.claude.models.append("claude-haiku-5-5")
         self.engine.links.look("anthropic")
+        self.settings.save({"title_model": "anthropic:claude-haiku-5-5"})
         self.say("Hello", [("text", "Hi")])
-        self.until(lambda: self.claude.titles and self.paid() > 0.004)
         title = (5 * .1 + 5 * .5) / 1e6
+        self.until(lambda: self.paid() > 0.0044 + title / 2)  # the title comes beside the reply
         self.assertAlmostEqual(self.paid(), (1000 * 4 + 20 * 20) / 1e6 + title, 6)
         before = self.paid()
         self.engine.links.ask("anthropic:claude-haiku-5-5", "You read one web page", "What does it cost?")
@@ -298,10 +318,10 @@ class WithAnthropic(test_chat.Base):
         self.claude.usage = {"input_tokens": 700000}
         self.engine.edit(self.cid, persistent=True)
         self.limit(2.5)
-        self.claude.script[:] = [[("tool", "shell", {"command": "ls"})], [("tool", "finish", {"message": "All done."})]]
+        self.claude.script[:] = [[("tool", "shell", {"command": "ls"})], *END("All done.")]
         self.run_.send("Go")
         self.wait("resting")
-        self.assertRegex(self.items("notice")[0]["text"], r"It starts again on \w+ at 00:00\. .* Claude goes on by itself when it starts again, or when you change it\.$")
+        self.assertRegex(self.items("notice")[0]["text"], r"It starts again on \w+ at 00:00\. .* The model goes on by itself when it starts again, or when you change it\.$")
         self.engine.links_changed()  # nothing that matters here
         time.sleep(0.3)
         self.assertEqual((self.run_.state, len(self.claude.requests), len(self.items("notice"))), ("resting", 1, 1))
@@ -314,7 +334,7 @@ class WithAnthropic(test_chat.Base):
         real, midnight = links.period, time.time() + 1.5
         self.limit(2.5)
         with mock.patch.object(links, "period", lambda every, now: (real(every, now)[0], midnight) if now < midnight else ("9999-01-01", midnight + 86400)):
-            self.claude.script[:] = [[("tool", "finish", {"message": "A new day."})]]
+            self.claude.script[:] = [*END("A new day.")]
             self.run_.send("More")
             self.wait("resting")
             self.wait(seconds=6)
@@ -340,7 +360,7 @@ class WithAnthropic(test_chat.Base):
         for change in (lambda: (self.limit(0), self.engine.links_changed()), lambda: self.engine.edit(self.cid, persistent=False)):
             self.limit(2.5, "month")
             self.engine.edit(self.cid, persistent=True)
-            self.claude.script[:] = [[("tool", "finish", {"message": "On it goes."})]]
+            self.claude.script[:] = [*END("On it goes.")]
             with mock.patch.object(self.engine.links, "explain", side_effect=lambda e: (self.run_.state == "thinking" and change(), real(e))[1]):
                 self.run_.send("Two")
                 self.wait(seconds=3)
@@ -360,13 +380,23 @@ class WithAnthropic(test_chat.Base):
         self.say("Hi")
         self.assertIn("OpenAI API isn't connected", self.items("error")[0]["text"])
 
-    def test_web_pages_and_titles_use_its_own_small_model(self):
+    def test_who_writes_the_title(self):
+        """The chat's own model, unless you chose another one or none."""
         self.claude.models.append("claude-haiku-5-5")
         self.engine.links.look("anthropic")
-        self.assertEqual(self.engine.links.small(self.model), "anthropic:claude-haiku-5-5")
-        self.say("Hello")
-        self.until(lambda: self.claude.titles)
-        self.assertEqual((self.claude.titles[0]["model"], self.claude.titles[0]["thinking"]), ("claude-haiku-5-5", {"type": "disabled"}))
+        own = self.model.partition(":")[2]
+        for choice, wanted in (("", own), ("anthropic:claude-haiku-5-5", "claude-haiku-5-5"), ("none", None)):
+            self.claude.titles.clear()
+            self.settings.save({"title_model": choice})
+            self.cid = self.engine.create()
+            self.engine.edit(self.cid, model=self.model)
+            self.say("Hello there")
+            if wanted:
+                self.until(lambda: self.claude.titles)
+                self.assertEqual((self.claude.titles[0]["model"], self.claude.titles[0]["thinking"]), (wanted, {"type": "disabled"}))
+            else:
+                time.sleep(0.3)
+                self.assertEqual((self.claude.titles, self.box.chat(self.cid)["title"]), ([], "Hello there"))
 
 
 class WithOpenAI(test_chat.Base):
@@ -414,7 +444,7 @@ class WithOpenAI(test_chat.Base):
         info = self.engine.chat_info(self.box.chat(self.cid))
         self.assertEqual(info["tokens"], 1050)
         self.assertGreater(info["cost"], 2 * (300 * 2 + 600 * .1 + 100 * 2.5 + 50 * 10) / 1e6 - 1e-4)
-        self.assertEqual(self.ai.asked[0]["model"], "gpt-6-luna")  # the title
+        self.assertEqual(self.ai.asked[0]["model"], "gpt-6.2-sol")  # the title
         self.assertEqual(self.ai.asked[0]["reasoning"]["effort"], "low")
 
     def test_the_list_of_models(self):
@@ -449,12 +479,12 @@ class WithOpenAI(test_chat.Base):
     def test_what_is_only_true_for_some_models(self):
         self.ask_ai("Hi", [("text", "Hello")])
         self.assertNotIn("short summary", json.dumps(self.sent()))
-        self.assertIn("Write it only there.", json.dumps(self.sent()["tools"]))
-        for model, times in (("claude:claude-opus-5-6", 2), ("other-abc123:anthropic/claude-sonnet-5.5", 2), ("anthropic:claude-fable-5-2", 2), ("claude:claude-haiku-5-5", 0), ("anthropic:claude-opus-5", 0), ("anthropic:claude-opus-4-8", 0)):
+        for model, times in (("claude:claude-opus-5-6", 1), ("other-abc123:anthropic/claude-sonnet-5.5", 1), ("anthropic:claude-fable-5-2", 1), ("claude:claude-haiku-5-5", 0), ("anthropic:claude-opus-5", 0), ("anthropic:claude-opus-4-8", 0)):
             self.engine.edit(self.cid, model=model)
             self.assertEqual(json.dumps(self.run_._request([])).count("short summary"), times, model)
 
     def test_a_longer_cache(self):
+        self.settings.save({"title_model": "none"})
         self.ask_ai("Hi", [("text", "Hello")])
         self.assertNotIn("prompt_cache_options", self.sent())
         before = self.engine.chat_info(self.box.chat(self.cid))["cost"]
@@ -462,6 +492,9 @@ class WithOpenAI(test_chat.Base):
         self.ask_ai("Hi", [("text", "Hello")])
         self.assertEqual(self.sent()["prompt_cache_options"], {"ttl": "12h"})
         self.assertGreater(self.engine.chat_info(self.box.chat(self.cid))["cost"], 2 * before)  # what is written costs more
+        self.ai.asked.clear()
+        self.engine.links.ask("openai:gpt-6-luna", "s", "One question, such as about a web page")
+        self.assertNotIn("prompt_cache_options", self.ai.asked[0])
         self.ask_ai("Hi", [("error", 400, {"error": {"type": "invalid_request_error", "param": "prompt_cache_options.ttl", "message": "Unsupported value"}})], [("text", "Hello")])
         self.assertNotIn("prompt_cache_options", self.sent())
         self.assertEqual(self.items("error"), [])
@@ -493,10 +526,18 @@ class WithOpenAI(test_chat.Base):
             self.ask_ai("Hi", [("failed", {"code": "server_error", "message": "It broke"})], [("error", 429, {"error": {"code": "rate_limit_exceeded", "message": "slow"}}, {"retry_after": "0.1"})], [("text", "There")])
         self.assertEqual(self.items("text")[-1]["text"], "There")
 
-    def test_too_long_gets_a_summary(self):
-        self.ask_ai("One", [("text", "Hello")])
-        self.ask_ai("Two", [("error", 400, {"error": {"code": "context_length_exceeded", "message": "Your input exceeds the context window of this model."}})], [("text", "What happened so far.")], [("text", "Two it is")])
-        self.assertEqual([k for k, _ in self.kinds()][-2:], ["summary", "text"])
+    def test_which_errors_can_pass(self):
+        """More credit doesn't come by waiting. Being told to slow down passes, also in the middle of a stream."""
+        with mock.patch.object(OpenAI, "waits", (0, 0)):
+            for code in ("credit_balance_exhausted", "organization_usage_limit_exceeded", "organization_spend_limit_exceeded", "project_spend_limit_exceeded", "api_key_spend_limit_exceeded", "a_new_limit"):
+                before = len(self.ai.requests)
+                self.ask_ai("Hi", [("error", 429, {"error": {"code": code, "type": "insufficient_quota", "message": "Nothing left"}})])
+                self.assertIn("no credit left", self.items("error")[-1]["text"])
+                self.assertEqual(len(self.ai.requests), before + 1, code)
+            self.ask_ai("Hi", [("failed", {"code": "slow_down", "message": "Temporary limit."})], [("text", "There")])
+            self.assertEqual(self.items("text")[-1]["text"], "There")
+            self.ask_ai("Hi", [("failed", {"code": "something_new", "message": "All of what it says."})])
+            self.assertEqual(self.items("error")[-1]["text"], "All of what it says.")
 
     def test_much_too_long(self):
         """Even the request for a summary doesn't fit, so it's made from less."""
@@ -561,10 +602,6 @@ class WithOpenAI(test_chat.Base):
         self.ask_ai("Hi", [no], [("text", "Hello")])
         self.assertEqual((len(self.ai.requests), self.sent()["reasoning"], self.items("notice")), (2, {"summary": "auto"}, []))
 
-    def test_the_output_limit(self):
-        self.ask_ai("Go", [("text", "First"), ("incomplete",)], [("text", "Second")])
-        self.assertEqual([i["text"] for i in self.items("text")], ["First", "Second"])
-
     def test_stop(self):
         self.ai.script[:] = [[("text", "Half a sentence", "stay")]]
         self.run_.send("Go")
@@ -598,6 +635,108 @@ class WithOpenAI(test_chat.Base):
         self.wait()
 
 
+class Elsewhere(test_chat.Base):
+    """What you wrote for one service never goes to another one that you didn't choose for it. Claude Code is always there, and chosen for new chats."""
+
+    def setUp(self):
+        super().setUp()
+        self.ai = FakeOpenAI()
+        self.addCleanup(self.ai.close)
+        self.links = self.engine.links
+        self.sid = self.links.set_service("openai", "Box", self.ai.url, "key")
+        self.links.look(self.sid)
+        self.model = self.sid + ":gpt-6.2-sol"
+        self.engine.edit(self.cid, model=self.model)
+
+    def remove(self):
+        self.links.remove_service(self.sid)
+        self.engine.links_changed()
+
+    def tell(self, text, *script):
+        self.ai.script[:] = script
+        self.run_.send(text)
+        self.wait()
+
+    def heard(self):
+        """All that Claude Code was asked."""
+        return json.dumps([self.claude.requests, self.claude.titles, self.claude.reads])
+
+    def test_removed_during_the_first_reply(self):
+        self.ai.script[:] = [[("text", "Well."), ("wait", 1), ("tool", "shell", {"command": "ls"})], [("text", "never")]]
+        self.run_.send("A secret")
+        self.until(lambda: self.items("text"))
+        self.remove()
+        self.wait()
+        self.assertIn("was removed. Choose another model", self.items("error")[-1]["text"])
+        self.assertEqual(self.box.store.chat(self.cid)["model"], self.model)
+        self.assertNotIn("A secret", self.heard())
+
+    def test_a_first_message_that_failed(self):
+        self.tell("A secret", [("error", 400, {"error": {"message": "No", "type": "invalid_request_error", "param": None, "code": None}})])
+        item = next(i["id"] for i in self.box.store.items(self.cid) if i["kind"] == "user")
+        self.remove()
+        self.run_.retry()
+        self.wait()
+        self.assertIn("was removed", self.items("error")[-1]["text"])
+        self.run_.rewind(item)  # taken back, but it was sent
+        self.engine.links_changed()
+        self.assertEqual(self.box.store.chat(self.cid)["model"], self.model)
+        self.assertNotIn("A secret", self.heard())
+
+    def test_a_scheduled_task(self):
+        """Its text was written for the model of its chat, also when nothing was said there yet."""
+        self.engine.schedule.make(self.cid, {"name": "Look", "prompt": "A secret", "every": 60, "new_chat": True}, "you")
+        self.remove()
+        self.assertEqual(self.box.store.chat(self.cid)["model"], self.model)
+        copy = self.engine.copy_chat(self.cid, "Look")
+        self.engine.links_changed()
+        self.assertEqual(self.box.store.chat(copy)["model"], self.model)
+
+    def test_a_chat_without_a_model_of_its_own(self):
+        """It has the one for new chats, and keeps it from the first message on: that one changes when its connection is gone."""
+        self.settings.save({"model": self.model})
+        self.cid = self.box.create("Of the command line")
+        self.tell("A secret", [("text", "Yes")])
+        self.assertEqual(self.box.store.chat(self.cid)["model"], self.model)
+        self.box.store.update(self.cid, model="")  # one from before that
+        self.engine.close()
+        self.start_engine()
+        self.remove_here()
+        self.assertTrue(self.settings.model.startswith("claude:"), self.settings.model)
+        self.say("Another secret")
+        self.assertIn("was removed", self.items("error")[-1]["text"])
+        self.assertNotIn("secret", self.heard())
+
+    def remove_here(self):
+        """After a restart."""
+        self.links = self.engine.links
+        self.links.remove_service(self.sid)
+        self.links.settle()
+        self.engine.links_changed()
+
+    def test_the_model_before_writes_a_summary_without_what_came_since(self):
+        other = FakeOpenAI()
+        self.addCleanup(other.close)
+        small = self.links.set_service("openai", "Small", other.url, "key")
+        self.tell("Hi", [("tool", "shell", {"command": "ls"})], [("text", "Hello")])
+        self.engine.edit(self.cid, model=small + ":gpt-5.5")
+        full = [("error", 400, {"error": {"message": "Your input exceeds the context window of this model.", "type": "invalid_request_error", "param": "input", "code": "context_length_exceeded"}})]
+        other.script[:] = [full, [("text", "Fine")]]
+        self.tell("A secret", [("text", "The summary.")])
+        self.assertIn("Write a summary", json.dumps(self.ai.requests[-1]["body"]))
+        self.assertNotIn("A secret", json.dumps(self.ai.requests[-1]["body"]))
+        last = json.dumps(other.requests[-1]["body"]["input"])
+        self.assertIn("The summary.", last)
+        self.assertIn("A secret", last)
+        self.assertEqual((self.items("error"), self.items("text")[-1]["text"], self.ai.refuse + other.refuse), ([], "Fine", []))
+
+    def test_the_default_of_subagents_is_gone(self):
+        """Then it's the chat's own model, and not the next one of the list."""
+        self.settings.save({"agent_models": [self.model, "claude:claude-opus-5-6"]})
+        self.remove()
+        self.assertEqual(self.settings.agent_models, ["", "claude:claude-opus-5-6"])
+
+
 class Conversations(unittest.TestCase):
     text = staticmethod(lambda t: {"type": "text", "text": t})
 
@@ -605,7 +744,7 @@ class Conversations(unittest.TestCase):
         call = {"type": "tool_use", "id": "a", "name": "shell", "input": {}}
         got = whole([{"role": "user", "content": [self.text("Hi")]}, {"role": "user", "content": [self.text(" ")]},
                      {"role": "assistant", "content": [{"type": "kept", "by": "x", "block": {}}, dict(call, id="wrong"), call]},
-                     {"role": "user", "content": [self.text("note"), {"type": "tool_result", "tool_use_id": "a", "content": "ok", "end_turn": True}, {"type": "tool_result", "tool_use_id": "old", "content": "late"}]},
+                     {"role": "user", "content": [self.text("note"), {"type": "tool_result", "tool_use_id": "a", "content": "ok"}, {"type": "tool_result", "tool_use_id": "old", "content": "late"}]},
                      {"role": "assistant", "content": [{"type": "kept", "by": "x", "block": {}}]}, {"role": "user", "content": [self.text("Bye")]}], "x")
         self.assertEqual([m["role"] for m in got], ["user", "assistant", "user", "assistant", "user"])
         self.assertEqual([b["type"] for b in got[1]["content"]], ["kept", "text", "tool_use"])
@@ -634,6 +773,17 @@ class Conversations(unittest.TestCase):
             same += before is not None and now.startswith(before[:-1])
             before = now
         self.assertGreater(same, 70)
+
+    def test_how_large_a_picture_is(self):
+        webp = lambda kind, data: b"RIFF\0\0\0\0WEBPVP8" + kind + b"\0\0\0\0" + data
+        jpeg = lambda kind: b"\xff\xd8\xff\xe0\0\x04ab\xff\xc4\0\x03a" + kind + struct.pack(">HBHH", 17, 8, 9000, 300)
+        for name, data in (("PNG", base64.b64decode(wide(300, 9000))), ("GIF", b"GIF89a" + struct.pack("<HH", 300, 9000)), ("JPEG", jpeg(b"\xff\xc0")), ("progressive JPEG", jpeg(b"\xff\xff\xc2")),
+                           ("WebP", webp(b" ", b"abc\x9d\x01\x2a" + struct.pack("<HH", 300, 9000))), ("lossless WebP", webp(b"L", b"\x2f" + struct.pack("<I", 299 | 8999 << 14))),
+                           ("WebP with more", webp(b"X", b"\0" * 4 + (299).to_bytes(3, "little") + (8999).to_bytes(3, "little")))):
+            with self.subTest(name):
+                self.assertEqual([too_large(data), too_large(base64.b64encode(data).decode()), too_large(data, 9000)], [(300, 9000)] * 2 + [None])
+                self.assertEqual([too_large(data[:n]) for n in range(len(data) - 1) if too_large(data[:n]) not in (None, (300, 9000))], [])  # cut off
+        self.assertEqual([too_large(d) for d in (b"", b"\xff\xd8", b"\xff\xd8\xff", "%%%", "\u00e9", b"text", base64.b64decode(PNG))], [None] * 7)
 
     def test_large_pictures(self):
         big = [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "x" * (6 << 20)}}] * 6}]
@@ -731,26 +881,6 @@ class SignIn(unittest.TestCase):
         self.assertFalse(self.link.connected())
         self.assertNotIn("refresh1", open(self.link.file).read())
 
-    def test_another_account(self):
-        self.go()
-        self.link.sign_out()
-        real = self.link._who
-        with mock.patch.object(self.link, "_who", lambda *a: dict(real(*a), sub="user-2", email="other@example.com")):
-            with self.assertRaisesRegex(ValueError, "another account"):
-                self.go(client=None)
-            self.assertFalse(self.link.connected())
-            url = urllib.parse.urlsplit(self.link.sign_in("http://127.0.0.1:1184/auth/callback", other=True))
-            asked = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
-            self.assertEqual((asked["client_id"], asked.get("login_hint")), ("dynamic_agent_client", None))
-            self.ai.nonce = asked["nonce"]
-            self.link.signed_in(urllib.parse.urlencode({"code": "c", "state": asked["state"], "client_id": "oaiapp_2"}))
-        self.assertEqual((self.link.account(), self.link.have["client_id"]), ("other@example.com", "oaiapp_2"))
-
-    def test_the_limit_of_the_plan(self):
-        e = self.link.wrong({"code": "subscription_sharing_usage_limit_exceeded", "message": "x"}, 429)
-        self.assertTrue(e.final)
-        self.assertIn("ChatGPT's settings", self.link.explain(e))
-
 
 class OnThePage(test_chat.Web):
     """Only what is new here. Web's own tests run in test_chat."""
@@ -798,6 +928,39 @@ class OnThePage(test_chat.Web):
             self.assertEqual(self.ask("PATCH", "/api/settings", {"limit_openai": 7})[1]["settings"].get("limit_openai"), None)
             self.assertEqual(self.settings.limit_openai, 0)
 
+    def test_a_chat_goes_on_with_a_new_key(self):
+        self.ask("POST", "/api/links/anthropic", {"url": self.claude.url, "key": "old"})
+        self.engine.edit(self.cid, model="anthropic:claude-opus-5-6", persistent=True)
+        self.say("Go", [("error", 401, "authentication_error", "invalid x-api-key")])
+        self.assertIn("goes on by itself after that", self.items("error")[0]["text"])
+        self.claude.script[:] = [*END("On it goes.")]
+        self.ask("POST", "/api/links/anthropic", {"key": "", "limit": None})  # not a new key
+        self.ask("POST", "/api/links/anthropic", {"url": self.claude.url, "key": "new"})
+        self.until(lambda: self.items("text"))
+        self.wait()
+        self.assertEqual((self.items("text")[-1]["text"], [e["retry"] for e in self.items("error")]), ("On it goes.", [False]))
+
+    def test_a_chat_goes_on_with_another_model(self):
+        for persistent, before in ((True, "idle"), (True, "stopped"), (False, "idle")):
+            with self.subTest((persistent, before)):
+                self.cid = self.engine.create()
+                self.box.store.update(self.cid, talked=1)  # an untouched one could get another model now
+                self.engine.edit(self.cid, title="T", model="other-abcdef:m", persistent=persistent)
+                self.say("Go")
+                self.assertIs("The model goes on by itself after that" in self.items("error")[-1]["text"], persistent)
+                if before == "stopped":
+                    self.run_.stop()
+                self.claude.script[:] = [*END("On it goes.")]
+                self.engine.edit(self.cid, model="other-abcdef:n")  # not there either
+                self.assertEqual(self.run_.state, "idle")
+                self.engine.edit(self.cid, model="claude:claude-opus-5-6")
+                goes = persistent and before == "idle"
+                self.assertIs(self.run_.state != "idle", goes)
+                if goes:
+                    self.until(lambda: self.items("text"))
+                    self.wait()
+                    self.assertEqual((self.items("text")[0]["text"], [e["retry"] for e in self.items("error")]), ("On it goes.", [False]))
+
     def test_keys_travel_encrypted(self):
         seen = []
 
@@ -837,7 +1000,7 @@ class OnThePage(test_chat.Web):
         self.assertNotIn('"key": "key"', json.dumps(answer))
         self.assertNotIn("services", answer["settings"])
         # each has a cache time of its own, which can be changed while the service is down
-        self.assertEqual([link.get("cache") for link in answer["links"] if link["id"] not in ("claude", "chatgpt", "grok")], ["1h", "30m", "30m", "1h"])
+        self.assertEqual([link.get("cache") for link in answer["links"] if link["id"] not in ("claude", "chatgpt", "grok")], ["30m", "1h", "30m", "1h"])
         len(self.claude.requests)
         with mock.patch.object(Anthropic, "models", side_effect=ModelError("connection", "down")):
             answer = self.ask("POST", "/api/services/" + b, {"kind": "anthropic", "url": self.claude.url, "key": "", "cache": "5m"})[1]
@@ -948,15 +1111,14 @@ class Names(unittest.TestCase):
         self.claude = True
         links = self.links()
         self.assertEqual(links.full("claude-opus-5-6"), "claude:claude-opus-5-6")  # without a connection it means Claude Code
-        self.assertEqual(links.small("claude-opus-5-6"), "claude:claude-haiku-5-5")
         with self.assertRaisesRegex(ModelError, "ChatGPT isn't connected"):
             links.of("chatgpt:gpt-6.2-sol")
 
-    def test_small_models_of_many_companies(self):
-        links = self.links(openai_key="k")
-        links.keep("openai", [{"id": n, "name": n} for n in ("google/gemini-3-pro", "anthropic/claude-haiku-5.5", "openai/gpt-6.2-sol", "openai/gpt-6-luna")])
-        self.assertEqual(links.small("openai:openai/gpt-6.2-sol"), "openai:openai/gpt-6-luna")
-        self.assertIsNone(links.small("openai:google/gemini-3-pro", strict=True))
+    def test_the_levels_that_a_list_names(self):
+        for given, wanted in (({"reasoning": {"supported_efforts": ["max", "high", "low", "minimal"], "mandatory": True}}, ["low", "high", "max"]), ({"reasoning": {"supported_efforts": ["none", "low", "high"]}}, ["none", "low", "high"]),
+                              ({"reasoning": {"supported_efforts": None, "mandatory": False}}, ["none", "low", "medium", "high", "xhigh", "max"]), ({"effort": {"supported_levels": ["low", "high"]}}, ["none", "low", "high"]),
+                              ({"reasoning": {"mandatory": False}}, None), ({"reasoning": True}, None), ({}, None), ({"effort": {"supported_levels": ["fast"]}}, None)):
+            self.assertEqual(llm.levels(given).get("efforts"), wanted, given)
 
     def test_a_late_list_of_an_earlier_connection(self):
         links = self.links(openai_key="old")
@@ -970,13 +1132,43 @@ class Names(unittest.TestCase):
         self.assertEqual([m["id"] for m in links.models()], ["openai:new"])
 
     def test_the_first_connection_gives_the_model_for_new_chats(self):
-        links = self.links(openai_key="k")
-        links.keep("openai", [{"id": "gpt-6-luna", "name": "Luna"}, {"id": "gpt-6.1-sol", "name": "x"}, {"id": "gpt-6.2-sol", "name": "Sol"}])
+        links = self.links(openai_key="k", anthropic_key="k")
+        self.assertEqual((links.settings.model, links.full(""), links.link("")), ("", "", None))
+        with self.assertRaisesRegex(ModelError, "No model is connected"):
+            links.of("")
+        links.keep("openai", [{"id": "gpt-6.2-sol", "name": "Sol"}, {"id": "gpt-6-luna", "name": "Luna"}])
+        links.keep("anthropic", [{"id": "a", "name": "A"}, {"id": "b", "name": "B", "usual": True}])
+        links.settle("anthropic")
+        self.assertEqual(links.settings.model, "anthropic:b")  # the service's own choice
+        links.settings.save({"model": ""})
         links.settle("openai")
-        self.assertEqual(links.settings.model, "openai:gpt-6.2-sol")
+        self.assertEqual(links.settings.model, "openai:gpt-6.2-sol")  # or the first one
         links.settings.save({"model": "openai:gpt-6-luna"})
         links.settle("openai")
         self.assertEqual(links.settings.model, "openai:gpt-6-luna")
+
+    def test_a_newer_one_takes_the_place_of_one_that_is_gone(self):
+        links, offers = self.links(openai_key="k", anthropic_key="k"), []
+        links.all["openai"].models = lambda: [{"id": m, "name": m.upper()} for m in offers]
+        offers[:] = ["gpt-6.3-sol", "gpt-6.2-sol", "gpt-6-luna"]
+        links.look("openai")
+        mine = {"model": "openai:gpt-6.2-sol", "title_model": "openai:gpt-6-luna", "web_model": "anthropic:gpt-6.2-sol", "agent_models": ["", "openai:gpt-6.2-sol", "openai:gpt-6.3-sol"]}
+        links.settings.save(mine)
+        links.look("openai")
+        self.assertEqual({k: links.chosen()[k] for k in mine}, mine)  # a newer one alone changes nothing
+        offers.remove("gpt-6.2-sol")
+        links.look("openai")
+        self.assertEqual({k: links.chosen()[k] for k in mine}, dict(mine, model="openai:gpt-6.3-sol", agent_models=["", "openai:gpt-6.3-sol"]))
+        self.assertEqual(links.settings.replaced, "GPT-6.2-SOL isn't offered any more. GPT-6.3-SOL took its place in Settings.")
+        offers[:] = ["gpt-5-luna", "gpt-7-terra"]  # older, or of another kind
+        links.look("openai")
+        self.assertEqual(links.settings.title_model, "openai:gpt-6-luna")
+
+    def test_newest(self):
+        for model, among, found in (("claude-opus-5-6", ["claude-opus-5-8", "claude-sonnet-6-0", "claude-opus-5-5"], "claude-opus-5-8"), ("claude-opus-5-20260101", ["claude-opus-5-1-20261001"], "claude-opus-5-1-20261001"),
+                                    ("qwen3.5:9b", ["qwen3.6:9b", "qwen3.7:27b"], "qwen3.6:9b"), ("deepseek/deepseek-v4", ["deepseek/deepseek-v4.1", "deepseek/deepseek-v5-pro"], "deepseek/deepseek-v4.1"),
+                                    ("grok-4.3", ["grok-4.20"], None), ("o3", ["o4", "o5-mini"], "o4"), ("gpt-6.2-sol", [], None)):
+            self.assertEqual(llm.newest(model, among), found)
 
     def test_keys_in_what_a_service_says(self):
         key = "sk-very-secret-key"

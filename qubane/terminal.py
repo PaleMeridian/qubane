@@ -1,4 +1,4 @@
-"""A terminal in a chat's container, for the user. It's the same shell and the same limits Claude has."""
+"""A terminal in a chat's container, for the user. It's the same shell and the same limits the model has."""
 
 import base64
 import contextlib

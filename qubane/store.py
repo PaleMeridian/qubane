@@ -22,14 +22,14 @@ CREATE TABLE chats (
   segment INTEGER NOT NULL DEFAULT 0,               -- goes up each time the chat is summarized
   pending TEXT NOT NULL DEFAULT '[]',               -- blocks that go out with the next message
   working INTEGER NOT NULL DEFAULT 0,               -- 1 while a turn runs, to notice an interruption
-  persistent INTEGER NOT NULL DEFAULT 0,            -- 1: Claude goes on until it calls finish
+  persistent INTEGER NOT NULL DEFAULT 0,            -- 1: the model goes on until it calls finish
   parent TEXT NOT NULL DEFAULT '',                  -- a subagent's chat: the chat it works for
   mode TEXT NOT NULL DEFAULT '',                    -- and what it can reach: none, read, shared or own
   pinned INTEGER NOT NULL DEFAULT 0,
   place TEXT NOT NULL DEFAULT '',                   -- the folder it is in on the page, empty: none
   gpu INTEGER NOT NULL DEFAULT 0,                   -- 1: its container gets the graphics card
   offline INTEGER NOT NULL DEFAULT 0,               -- 1: nothing of it gets to the internet
-  packages TEXT NOT NULL DEFAULT '[]',              -- the system packages Claude installed
+  packages TEXT NOT NULL DEFAULT '[]',              -- the system packages the model installed
   system TEXT NOT NULL DEFAULT '',                  -- and whether they are saved: changed, saved or lost
   skills TEXT NOT NULL DEFAULT '[]',                -- the skills you started in it
   servers TEXT NOT NULL DEFAULT '{}',               -- the MCP servers it uses: {id: [tools that needn't ask in this chat]}
@@ -41,7 +41,7 @@ CREATE TABLE folders (
   base TEXT NOT NULL DEFAULT '{}',                  -- "review": what each file was like when the chat first changed it
   drops TEXT NOT NULL DEFAULT '[]',                 -- "review": applied or taken back, but still in the chat's layer
   PRIMARY KEY (chat, name));
-CREATE TABLE sent (                                 -- what Claude was sent and answered. Never changed
+CREATE TABLE sent (                                 -- what the model was sent and answered. Never changed
   id INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
   segment INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL);
 CREATE TABLE items (                                -- what the page shows
@@ -60,7 +60,7 @@ CREATE TABLE buckets (                              -- memory. Each is one text
   version INTEGER NOT NULL DEFAULT 1, made REAL NOT NULL, changed REAL NOT NULL);
 CREATE TABLE bucket_chats (                         -- the chats that use a bucket
   bucket TEXT NOT NULL REFERENCES buckets(id) ON DELETE CASCADE, chat TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE, PRIMARY KEY (bucket, chat));
-CREATE TABLE bucket_names (                         -- names that are free again, and the last version Claude can have seen
+CREATE TABLE bucket_names (                         -- names that are free again, and the last version the model can have seen
   name TEXT PRIMARY KEY COLLATE NOCASE, version INTEGER NOT NULL);
 CREATE TABLE bucket_texts (                         -- what it said before
   id INTEGER PRIMARY KEY AUTOINCREMENT, bucket TEXT NOT NULL REFERENCES buckets(id) ON DELETE CASCADE, text TEXT NOT NULL, at REAL NOT NULL, by TEXT NOT NULL);
@@ -93,6 +93,12 @@ ALTER TABLE chats ADD COLUMN halted INTEGER NOT NULL DEFAULT 0;  -- 1: you press
 """, """
 ALTER TABLE chats ADD COLUMN talked REAL NOT NULL DEFAULT 0;  -- when its last turn began or ended, for the order of the list. used also counts files, terminals and the like
 UPDATE chats SET talked = COALESCE((SELECT MAX(created) FROM items WHERE chat = chats.id AND kind IN ('user', 'text')), created);
+""", """
+ALTER TABLE chats ADD COLUMN memory_gb REAL NOT NULL DEFAULT 0;  -- what its container may use, 0: as in the settings
+ALTER TABLE chats ADD COLUMN cpus REAL NOT NULL DEFAULT 0;
+""", """
+ALTER TABLE chats ADD COLUMN workspace_gb REAL NOT NULL DEFAULT 0;  -- 0: as in the settings
+ALTER TABLE chats ADD COLUMN bits32 INTEGER NOT NULL DEFAULT 0;     -- 1: 32-bit programs can run in its container
 """]  # each brings an older file up to date, in the form of LAYOUT. Add new ones at the end, never change old ones, and leave LAYOUT as it is
 
 
@@ -155,8 +161,13 @@ class Store:
     def update(self, cid, **values):
         with self.db() as db:
             for key, value in values.items():
-                assert key in ("title", "used", "talked", "state", "files_lost", "model", "effort", "tools_off", "titled", "tokens", "segment", "pending", "working", "persistent", "pinned", "place", "gpu", "offline", "servers", "system", "packages", "skills", "wrote", "halted")
+                assert key in ("title", "used", "talked", "state", "files_lost", "model", "effort", "tools_off", "titled", "tokens", "segment", "pending", "working", "persistent", "pinned", "place", "gpu", "memory_gb", "cpus", "workspace_gb", "bits32", "offline", "servers", "system", "packages", "skills", "wrote", "halted")
                 db.execute("UPDATE chats SET %s = ? WHERE id = ?" % key, (value, cid))
+
+    def move_used(self, first, last, by):
+        """The clock was set: what was used between these moments gets the time it has now. An untouched chat stays one."""
+        with self.db() as db:
+            db.execute("UPDATE chats SET used = used + ? WHERE used BETWEEN ? AND ? AND used != created", (by, first, last))
 
     def spend(self, cid, tokens, cost):
         """Count one reply: what you paid for it, and how full the context was after it. No tokens: only the cost."""
@@ -230,7 +241,7 @@ class Store:
     def held(self):
         """Waiting messages that somebody was changing."""
         with self.db() as db:
-            return [dict(id=r["id"], data=json.loads(r["data"])) for r in db.execute("SELECT id, data FROM items WHERE kind = 'user' AND instr(data, '\"held\": true')")]
+            return [dict(id=r["id"], kind="user", data=json.loads(r["data"])) for r in db.execute("SELECT id, data FROM items WHERE kind = 'user' AND instr(data, '\"held\": true')")]
 
     def add_item(self, cid, kind, data):
         now = time.time()
@@ -240,7 +251,7 @@ class Store:
 
     def save_item(self, item):
         with self.db() as db:
-            db.execute("UPDATE items SET data = ? WHERE id = ?", (json.dumps(item["data"]), item["id"]))
+            db.execute("UPDATE items SET kind = ?, data = ? WHERE id = ?", (item["kind"], json.dumps(item["data"]), item["id"]))
 
     def delete_item(self, cid, n):
         with self.db() as db:
@@ -315,7 +326,7 @@ class Store:
             db.execute("INSERT INTO buckets (id, name, about, most, made, changed, version) VALUES (?, ?, ?, ?, ?, ?, 1 + coalesce((SELECT version FROM bucket_names WHERE name = ?), 0))", (bid, name, about, most, now, now, name))
 
     def set_bucket(self, bid, by="", **values):
-        """Change a bucket. What Claude is told about gets the next version number, and an old text is kept for a while."""
+        """Change a bucket. What the model is told about gets the next version number, and an old text is kept for a while."""
         with self.db() as db:
             old = db.execute("SELECT * FROM buckets WHERE id = ?", (bid,)).fetchone()
             if old and "text" in values and values["text"] != old["text"]:

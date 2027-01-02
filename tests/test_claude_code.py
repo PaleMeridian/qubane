@@ -1,6 +1,7 @@
 """Claude Code in its own container, on a real Docker. Run it like test_sandbox. The first time, it downloads the image."""
 
 import contextlib
+import glob
 import json
 import os
 import subprocess
@@ -85,7 +86,13 @@ class Real(OneChat):
         inside = json.loads(docker("inspect", c))[0]
         self.assertEqual([m["Destination"] for m in inside["Mounts"] if m["Destination"] != "/tests"], ["/data"])
         self.assertEqual((inside["HostConfig"]["ReadonlyRootfs"], inside["HostConfig"]["CapDrop"], inside["HostConfig"]["PortBindings"] or {}), (True, ["ALL"], {}))
+        self.links.settings.model = ""
+        self.links.look("claude")
+        offers = {m["id"]: m for m in self.links.models() if m["link"] == "claude"}
+        self.assertLessEqual({"claude:claude-opus-5-6", "claude:claude-opus-5-5"}, set(offers))
+        self.assertIn("high", offers["claude:claude-opus-5-6"]["efforts"])
         engine = Engine(self.box, self.links)
+        self.assertEqual(self.links.split(self.links.settings.model)[0], "claude")
         engine.edit(self.cid, model="claude-opus-5-6")
         run = engine.run(self.cid)
 
@@ -111,6 +118,10 @@ class Real(OneChat):
         self.assertIn("It is made.", json.dumps(seen[-1]["messages"]))  # it went on where it was
         self.assertEqual(engine.chat_info(self.box.chat(self.cid))["model"], "claude:claude-opus-5-6")
         self.assertEqual(engine.chat_info(self.box.chat(self.cid))["cost"], 0)
+        said = lambda: [p for p in glob.glob(self.link.folder + "/claude/projects/*/*.jsonl") if "It is made." in open(p).read()]
+        self.assertTrue(said())
+        engine.delete(self.cid, keep_archive=False)
+        self.until(lambda: not said() and "qubane-" + self.cid not in open(self.link.folder + "/work/sessions.json").read())
         self.links.close()
         self.assertEqual(docker("ps", "-q", "--filter", "name=" + c), "")
 

@@ -3,6 +3,7 @@
 Every "blocked" is only shown after the same connection worked from an ordinary container or from
 WSL, because an address where nothing answers would look blocked too."""
 
+import contextlib
 import os
 import platform
 import re
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import time
 
+from . import windows
 from .browser import Browsers, Taken
 from .sandbox import SandboxError
 
@@ -24,14 +26,11 @@ WINDOWS_ADDRESSES = ("Get-NetIPConfiguration | Where-Object {$_.IPv4DefaultGatew
                      "{$_.IPv4DefaultGateway.NextHop; $_.IPv4Address.IPAddress}")
 
 
-def powershell(command):
-    for name in ("powershell.exe", "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"):
-        try:
-            r = subprocess.run([name, "-NoProfile", "-NonInteractive", "-Command", command], stdin=subprocess.DEVNULL,
-                               capture_output=True, timeout=60)
+def powershell(command, timeout=60):
+    for program in windows.PROGRAMS:
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            r = subprocess.run([*program, "-NoProfile", "-NonInteractive", "-Command", command], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
             return r.stdout.decode(errors="replace").replace("\r", "").strip() if r.returncode == 0 else ""
-        except (OSError, subprocess.TimeoutExpired):
-            pass
     return ""
 
 
@@ -147,7 +146,7 @@ class Check:
         wrong = [w for w in box.review_finish(cid, name, found["token"], [c["id"] for c in found["changes"]], True).values() if w]
         self.show(untouched and not wrong and read() == "reviewed" and os.path.exists(os.path.join(real, "new.txt")), "%s: with review, changes arrive only when they're approved" % label, wrong or found["changes"])
         if os.path.isdir(box._dir(cid, "changes", name, "base")):
-            self.show(None, "%s: with review, Claude works on a copy here, so sharing a large folder takes a while" % label)
+            self.show(None, "%s: with review, the model works on a copy here, so sharing a large folder takes a while" % label)
         box.remove_folder(cid, name, confirmed=True)
         os.unlink(os.path.join(real, "new.txt"))
         with open(file, "w", encoding="utf-8") as f:
@@ -233,7 +232,7 @@ class Check:
             through = True
         except Taken:
             through = False
-        self.show(not through, "nothing from Claude gets through while you have control")
+        self.show(not through, "nothing from the model gets through while you have control")
         browsers.close(self.cid)
         self.show(not self.box._docker("ps", "-aq", "--filter", "name=" + name).stdout.strip(), "it's gone when it's closed")
 

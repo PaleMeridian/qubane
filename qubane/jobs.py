@@ -2,6 +2,7 @@
 
 import json
 import logging
+import sqlite3
 import threading
 import time
 
@@ -12,9 +13,10 @@ log = logging.getLogger("qubane")
 
 MOST = 20           # commands of one chat at the same time
 DAY = 86400         # seconds after which one is stopped, unless its call says otherwise
-TOLD = 3000         # characters of its output that Claude gets when it ends
+TOLD = 3000         # characters of its output that the model gets when it ends
 KEPT = 10000        # and when it asks
 SHOWN = 100000      # and what the page gets while it runs
+AGAIN = 5           # seconds until something is saved again that couldn't be
 
 
 def spell(seconds):
@@ -23,12 +25,26 @@ def spell(seconds):
     return "%dh %dm" % (h, m) if h else "%dm %ds" % (m, s) if m else "%ds" % s
 
 
+def surely(team, do, *args):
+    """How something ended must not get lost, or others would wait for it for ever. When it can't be saved, such as on a full
+    disk, it's tried again until it can."""
+    while True:
+        try:
+            with team.lock:
+                return do(*args)
+        except sqlite3.Error as e:
+            log.warning("chat %s: the end of something in the background can't be saved now: %s", team.run.cid, e)
+        if team.engine.closing.wait(AGAIN):
+            return None
+
+
 class Job:
     def __init__(self, n, command, item, state="running", began=0, about=""):
         self.about = about
         self.id, self.command, self.item, self.state, self.began = n, command, item, state, began
         self.tail, self.total, self.code, self.why, self.took = "", 0, None, "", 0
-        self.cancel, self.by, self.quick, self.over = threading.Event(), None, False, threading.Event()
+        self.cancel, self.by, self.quick, self.over, self.alone = threading.Event(), None, False, threading.Event(), False
+        self.missed, self.told = None, False  # how it ended while the chat was being deleted, and whether the model knows
 
     def called(self):
         line = " ".join(self.command.split())
@@ -71,7 +87,7 @@ class Jobs:
         return [j for j in self.all.values() if j.state == "running"]
 
     def start(self, item, given, where):
-        """Returns what Claude is told, and the extra data for the page. A command that ends at once is answered like any other."""
+        """Returns what the model is told, and the extra data for the page. A command that ends at once is answered like any other."""
         run = self.run
         with self.lock:
             if len(self.active()) >= MOST:
@@ -102,46 +118,51 @@ class Jobs:
                     run.append(j.item, text[:room], "output")
         try:
             result = run.box.run(where, given["command"], cwd=given.get("folder", "/workspace"), timeout=given.get("seconds") or DAY, on_output=on_output, cancel=j.cancel)
-            if any(f["level"] == "review" for f in run.store.folders(where)):
-                run.engine.run(where).count_changes(run.box.note_changes(where))
+            run.engine.count(where)
         except SandboxError as e:
             wrong = str(e)
         except Exception as e:
             log.exception("background command in chat %s", run.cid)
             wrong = "Something went wrong inside Qubane: %s: %s" % (type(e).__name__, e)
-        with self.lock:
-            self._ended(j, result or {}, wrong)
+        surely(self.team, self._ended, j, result or {}, wrong)
+        surely(self.team, self.team.knock)
 
     def _ended(self, j, result, wrong):
         run = self.run
-        j.took, j.code = time.time() - j.began, result.get("exit_code")
+        j.took, j.code = j.took or time.time() - j.began, result.get("exit_code")
         stopped = bool(result.get("cancelled") or result.get("container_stopped"))
         j.state = "stopped" if stopped or result.get("timed_out") else "failed" if wrong or j.code else "done"
         j.why = "could not run: %s It ended" % wrong if wrong and not result else "was stopped by the user" if result.get("cancelled") and j.by != "claude" else "was stopped" if result.get("cancelled") \
             else "ended because the container was stopped," if result.get("container_stopped") else "was stopped, because that was its longest time," if result.get("timed_out") else "ended with exit code %s" % j.code
+        if result.get("blocked"):
+            j.why += ". " + result["blocked"].rstrip(".")
+        if result.get("out_of_memory"):
+            j.why += ". " + result["out_of_memory"].rstrip(".")
         if self.team.closed or not run.store.chat(run.cid) or self.all.get(j.id) is not j:
+            j.missed = result, wrong
             return j.over.set()
-        data = {"job_state": j.state, "took": round(j.took, 1), "why": j.why, "exit_code": j.code or 0}
-        if not j.quick and j.by != "claude":  # else the call that waits for it says so
+        data = {"job_state": j.state, "took": round(j.took, 1), "why": j.why, "exit_code": j.code or 0, **({"out_of_memory": result["out_of_memory"]} if result.get("out_of_memory") else {})}
+        if not j.quick and j.by != "claude" and not j.told:  # else the call that waits for it says so
             text = "[Your background command %s %s.]\n%s" % (j.called(), j.how(), j.said(TOLD))
             data["said"] = j.item["data"].get("said", []) + [text]  # to be told again when you go back to before it
-            run.add_pending([dict({"type": "text", "agent": j.id, "text": text}, **({} if stopped else {"wake": True}))])
+            run.add_pending([dict({"type": "text", "agent": j.id, "text": text}, **({} if stopped and not (j.alone and run.chat()["persistent"]) else {"wake": True}))])
+            j.told = True  # also when the rest can't be saved now
         run.change(j.item, **data)
         j.over.set()
         run.engine.changed(run.cid)
-        self.team.knock()
 
-    def stop(self, j, by="user"):
+    def stop(self, j, by="user", alone=False):
+        """alone: you stopped just this one, so in persistent mode the chat goes on without it."""
         with self.lock:
-            j.by = j.by or by
+            j.by, j.alone = j.by or by, alone
         j.cancel.set()
 
     def settle(self):
         """The chat stays after all, but its commands were stopped."""
-        with self.lock:
-            for j in self.all.values():
-                if j.state != "running" and j.item["data"].get("job_state") == "running":
-                    self.run.change(j.item, job_state=j.state, took=round(j.took, 1), why=j.why)
+        for j in list(self.all.values()):
+            if j.missed:
+                missed, j.missed = j.missed, None
+                self._ended(j, *missed)
 
     def close(self):
         for j in self.active():

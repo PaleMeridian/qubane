@@ -55,6 +55,8 @@ def drive_mounts():
 
 def resolve(text, drives=None):
     """Turn what was typed or pasted into a Folder, following links to the real location."""
+    if re.match(r"/(?!/)[^\0\n]*\Z", text or "") and os.path.isdir(text):  # as it is: a name can end in a space, and there may be one without
+        return from_linux(text, drive_mounts() if drives is None else drives, shown=text)
     text = re.sub("[\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", text or "")  # Windows adds invisible characters when you copy a path
     text = text.strip().strip('"').strip("'").strip()
     if re.match(r"file:///", text, re.I):
@@ -142,8 +144,8 @@ def warnings(folder, writable, seconds=2.0):
     where = folder.path
     if folder.kind == "windows":
         where = next((os.path.join(m, folder.path[3:].replace("\\", "/")) for m, d in drive_mounts().items() if d == folder.path[0]), None)
-    if writable and where and os.path.exists(os.path.join(where, ".git")):
-        found.append("This is a git repository. With write access, Claude could add a git hook or change a script that then runs on "
+    if writable and where and (".git" in where.lower().split("/") or os.path.exists(os.path.join(where, ".git"))):
+        found.append("This is a git repository. With write access, the model could add a git hook or change a script that then runs on "
                      "your PC. Look at changes before you commit or run anything there.")
     if folder.kind == "linux":
         end = time.monotonic() + seconds
@@ -151,7 +153,7 @@ def warnings(folder, writable, seconds=2.0):
             for name in files:
                 try:
                     if stat.S_ISSOCK(os.lstat(os.path.join(top, name)).st_mode):
-                        found.append("%s is a live connection to a program in WSL. Claude could use it, even when the folder is "
+                        found.append("%s is a live connection to a program in WSL. The model could use it, even when the folder is "
                                      "read-only." % os.path.join(top, name))
                         return found
                 except OSError:

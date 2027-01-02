@@ -1,4 +1,4 @@
-"""Scheduled tasks: messages that are sent to Claude by themselves, once or again and again.
+"""Scheduled tasks: messages that are sent to the model by themselves, once or again and again.
 
 A task belongs to the chat it was made in, and runs there or, if you want, in a new chat each time. It only runs
 while Qubane does. One that was missed runs once when Qubane is back, unless it's too late by then: that's a setting,
@@ -68,7 +68,7 @@ def next_cron(text, after):
 
 
 def moment(text):
-    """A local date and time as Claude or the page writes it."""
+    """A local date and time as the model or the page writes it."""
     text = str(text).strip().replace("T", " ")
     for form in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
         with contextlib.suppress(ValueError, OverflowError):
@@ -117,7 +117,7 @@ class Schedule:
         return out
 
     def told(self, t):
-        """One task in words, for Claude."""
+        """One task in words, for the model."""
         when = "every %s" % span(t["every"] * 60) if t["every"] else "on the schedule %s" % t["cron"] if t["cron"] else "once"
         state = {"active": "next run %s" % clock(t["next"]) if t["next"] else "", "paused": "paused by the user", "done": "ended", "missed": "missed"}[t["state"]]
         return "%s (id %s): %s, %s%s%s" % (json.dumps(t["name"], ensure_ascii=False), t["id"], when, state, ", in a new chat each time" if t["fresh"] else "", ", frozen" if t["frozen"] else "")
@@ -242,7 +242,7 @@ class Schedule:
         self.changed()
 
     def for_claude(self, cid, given):
-        """The tool. Claude reaches the tasks of its own chat only, and can't touch frozen ones."""
+        """The tool. The model reaches the tasks of its own chat only, and can't touch frozen ones."""
         now, what = time.time(), given["action"]
         its = {k: v for k, v in given.items() if k not in ("action", "id")}
         here = "It is %s now." % clock(now)
@@ -286,6 +286,14 @@ class Schedule:
             step, last = t["every"] * 60, t["next"] or now
             return last + (int(max(0, now - last) // step) + 1) * step
         return None
+
+    def set_back(self, now):
+        """The clock was ahead, and is right again. What ran meanwhile would wait until the time it had then."""
+        with self.lock:
+            for t in self.store.tasks(state="active"):
+                if (t["every"] or t["cron"]) and max(t["last"] or 0, t["made"]) > now + 3600:
+                    self.store.set_task(t["id"], next=self._after(dict(t, next=None), now))
+        self.changed()
 
     def run_forever(self):
         while not self.stop.is_set():

@@ -1,12 +1,13 @@
 """Skills: folders with instructions (SKILL.md) and whatever files these need. The format is the one Claude Code uses.
 
 They are kept in ~/qubane/skills, one folder each, so you can also add and change them there. A chat sees copies of the
-ones it may use, read-only at /skills. Claude knows the names and descriptions of those it may start by itself; the
+ones it may use, read-only at /skills. The model knows the names and descriptions of those it may start by itself; the
 others only come in when you type /name."""
 
 import base64
 import binascii
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -22,11 +23,15 @@ from .sandbox import SandboxError
 
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 MOST_BYTES, MOST_FILES, MOST_TEXT = 50 << 20, 2000, 100000
-AUTO = ("claude", "you", "off")  # who starts it: Claude or you, only you, nobody
+AUTO = ("claude", "you", "off")  # who starts it: the model or you, only you, nobody
 
 
 class Exists(Exception):
     """There is a skill with this name already."""
+
+
+class Changed(Exception):
+    """A skill isn't as it was when you began to change it."""
 
 
 def parse(text):
@@ -107,7 +112,7 @@ class Skills:
         return [p for p in out if p != "SKILL.md"][:MOST_FILES]
 
     def listed(self):
-        """What Claude is told about the skills it may start by itself. None: there aren't any."""
+        """What the model is told about the skills it may start by itself. None: there aren't any."""
         lines = ["- %s: %s" % (s["name"], s["about"] or "(no description)") for s in self.all() if s["auto"] == "claude"]
         return "\n".join(lines) or None
 
@@ -124,13 +129,18 @@ class Skills:
         if len(text) > MOST_TEXT:
             raise SandboxError("SKILL.md can be up to %d characters. Put the rest in files beside it." % MOST_TEXT)
 
-    def save(self, name, about, body, new=False, before=None):
-        """Write a skill's instructions, from the page. before: its name until now. Its other files stay."""
+    def version(self, name):
+        return hashlib.sha256((self._text(name) or "").encode()).hexdigest()
+
+    def save(self, name, about, body, before=None, seen=None):
+        """Write a skill's instructions, from the page. before: its name until now. seen: its version when you began. Its other files stay."""
         name = clean_name(name)
         with self.lock:
             old = self._text(before) if before else ""
             if before and old is None:
                 raise SandboxError("That skill isn't there any more.")
+            if seen and seen != self.version(before):
+                raise Changed("This skill was changed from elsewhere while you had it open.")
             text = compose(old, name, about, body)
             self._check(name, text)
             if name != before and os.path.lexists(os.path.join(self.at, name)):
@@ -189,7 +199,7 @@ class Skills:
         return sorted(found)
 
     def look(self, files):
-        """Check a skill that Claude wrote, without adding it. files: tidied, so that what you're shown is what is added.
+        """Check a skill that the model wrote, without adding it. files: tidied, so that what you're shown is what is added.
         Returns its name and what it's for."""
         found = {p: v for p, v in files.items() if posixpath.basename(p).lower() == "skill.md"}
         if "SKILL.md" not in found:
@@ -222,7 +232,7 @@ class Skills:
         return os.path.join(self.box._dir(cid), "skills")
 
     def lend(self, cid):
-        """Bring a chat's copies up to date: the skills Claude may start, and those you started in this chat. Its container
+        """Bring a chat's copies up to date: the skills the model may start, and those you started in this chat. Its container
         shows this folder read-only, so changes show at once."""
         chat = self.store.chat(cid)
         with self.lock:
@@ -244,7 +254,7 @@ class Skills:
                 self.store.update(cid, skills=json.dumps(used + [name]))
 
     def instructions(self, skill, given="", files=True):
-        """What Claude gets when a skill starts. files: whether it has a container to open them in."""
+        """What the model gets when a skill starts. files: whether it has a container to open them in."""
         text, others = skill["text"], self.files(skill["name"])
         if "$ARGUMENTS" in text:
             text = text.replace("$ARGUMENTS", given)

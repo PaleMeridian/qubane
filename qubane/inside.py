@@ -42,6 +42,16 @@ for pid in found:
     except OSError: pass
 """
 
+# The marks of commands that were started from outside, before a moment in seconds since the PC started, and still run.
+RUNNING = r"""
+import os, sys
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        state, parent, *more = open("/proc/%s/stat" % pid, "rb").read().rsplit(b")", 1)[1].split()
+        if parent == b"0" and state != b"Z" and int(more[17]) / os.sysconf("SC_CLK_TCK") < float(sys.argv[1]): print(*(e[11:].decode() for e in open("/proc/%s/environ" % pid, "rb").read().split(b"\0") if e.startswith(b"QUBANE_RUN=")))
+    except OSError: pass
+"""
+
 # Stops the processes that have a shared folder open, and prints their names.
 RELEASE = r"""
 import os, signal, sys, time
@@ -73,7 +83,6 @@ for sig, wait in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 1.0)):
 print("\n".join(sorted(names)))
 """
 
-# Reads part of a file. The first line of output is the whole file's size.
 # Lets Python in a subagent's container find what pip installed for the chat, after its own packages.
 SEE_PACKAGES = """import os, site, sys
 there = "%s/.local/lib/python%d.%d/site-packages" % (sys.argv[1], *sys.version_info[:2])
@@ -82,15 +91,31 @@ os.makedirs(here, exist_ok=True)
 open(os.path.join(here, "of-the-chat.pth"), "w").write("import os, site; os.path.isdir(%r) and site.addsitedir(%r)\\n" % (there, there))
 """
 
+# Where the files and folders are that were picked for a subagent. A link is followed here, but not those inside a folder.
+FIND = r"""
+import json, os, sys
+areas, found = ("/workspace", "/archive", "/shared", "/skills", "/home/agent", "/tmp"), []
+for given in sys.argv[1:]:
+    path = os.path.realpath(os.path.join("/workspace", os.path.expanduser(given)))
+    if not os.path.exists(path):
+        sys.exit("There is no %s." % given)
+    if not any(path == a or path.startswith(a + "/") for a in areas):
+        sys.exit("%s isn't one of your files." % given)
+    if not os.access(path, os.R_OK | (os.X_OK if os.path.isdir(path) else 0)):
+        sys.exit("%s can't be read." % given)
+    found.append(path)
+print(json.dumps([p for p in dict.fromkeys(found) if not any(p.startswith(o + "/") for o in found)]))
+"""
+
+# Reads a file, up to a limit. The first line of output is the whole file's size.
 READ = r"""
 import os, stat, sys
-path, offset, limit = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+path, limit = sys.argv[1], int(sys.argv[2])
 try:
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode):
         sys.exit("%s is not a file" % path)
-    os.lseek(fd, offset, 0)
     out = sys.stdout.buffer
     out.write(b"%d\n" % info.st_size)
     while limit > 0:
@@ -193,9 +218,11 @@ finally:
 
 # Fetches a web page and turns it into text. The first line of output is JSON about it.
 FETCH = r"""
-import gzip, html.parser, json, re, sys, urllib.error, urllib.parse, urllib.request, zlib
+import html.parser, http.client, json, re, signal, sys, urllib.error, urllib.parse, urllib.request, zlib
 url = sys.argv[1]
 LIMIT = 5 * 1024 * 1024
+def late(*_): raise TimeoutError("it took too long")
+signal.signal(signal.SIGALRM, late); signal.alarm(45)  # some pages never end
 class Page(html.parser.HTMLParser):
     SKIP = {"script", "style", "noscript", "template", "svg", "nav", "footer", "iframe", "button", "select"}
     BLOCK = {"p", "div", "section", "article", "main", "header", "aside", "ul", "ol", "table", "blockquote", "figure", "dl", "dt", "dd", "details", "summary"}
@@ -238,6 +265,16 @@ class Page(html.parser.HTMLParser):
     def handle_data(self, data):
         if self.in_title: self.title += data
         elif not self.skip: self.put(data if self.pre else re.sub(r"\s+", " ", data))
+def unpack(data, kind):
+    out = b""
+    while data and len(out) < LIMIT * 4:  # gzip may have several parts
+        part = zlib.decompressobj(kind)
+        try: out += part.decompress(data, LIMIT * 4 - len(out))
+        except zlib.error:
+            if out: break  # only something after the end
+            raise
+        data = part.unused_data
+    return out
 def fail(text):
     print(json.dumps({"error": text})); sys.exit()
 try:
@@ -249,9 +286,21 @@ try:
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; Qubane; personal assistant)", "Accept": "text/html,text/plain,application/json,*/*;q=0.5",
                                                    "Accept-Language": "en,*;q=0.5", "Accept-Encoding": "gzip"})
     with urllib.request.urlopen(request, timeout=30) as r:
-        data, kind, final = r.read(LIMIT + 1), r.headers.get_content_type(), r.geturl()
-        charset = r.headers.get_content_charset()
-        if r.headers.get("Content-Encoding") == "gzip": data = zlib.decompressobj(31).decompress(data, LIMIT * 4)
+        data, size, missing = bytearray(), r.length, ""
+        kind, final, charset = r.headers.get_content_type(), r.geturl(), r.headers.get_content_charset()
+        try:
+            while len(data) <= LIMIT and len(data) != size and (part := r.read1(65536)): data += part
+            if size and len(data) < min(size, LIMIT): missing = "The connection broke off, so the rest of the page is missing."
+        except (OSError, http.client.HTTPException) as e:
+            if not data: raise
+            missing = "The page didn't end, so this is only what came in the first 45 seconds." if str(e) == "it took too long" else "The connection broke off, so the rest of the page is missing."
+        signal.alarm(0)
+        data, packed = bytes(data), (r.headers.get("Content-Encoding") or "").strip().lower()
+        if packed in ("gzip", "x-gzip"): data = unpack(data, 31)
+        elif packed == "deflate":  # some leave out its two first bytes
+            try: data = unpack(data, 15)
+            except zlib.error: data = unpack(data, -15)
+        elif packed in ("br", "zstd", "compress"): fail("The site sent this page packed in a way that can't be read here (%s). Try another source." % packed)
 except urllib.error.HTTPError as e:
     fail("The site answered with status %d (%s). It may block programs, or the page may not exist. Try another source." % (e.code, e.reason))
 except Exception as e:
@@ -268,7 +317,7 @@ if kind in ("text/html", "application/xhtml+xml"):
     page = Page(final); page.feed(text); page.close(); title = re.sub(r"\s+", " ", page.title).strip()
     text = re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+\n", "\n", "".join(page.out))).strip()
     thin = len(text) < 200
-print(json.dumps({"url": final, "title": title, "cut": cut, "thin": thin}))
+print(json.dumps({"url": final, "title": title, "cut": cut, "thin": thin, "missing": missing}))
 sys.stdout.write(text)
 """
 
@@ -334,4 +383,29 @@ async def main():
                 else: conns.pop(n); conn[0].put_nowait(None); n in gates and gates[n].set()
             except OSError: pass
 asyncio.run(main())
+"""
+
+# What a subagent made, from the lists of its files before and now. "made" gets the names of what goes back, and "next" is what the list
+# is after that. The deleted ones are null when there is no list from before. Files that it can't read itself aren't in either, so they count as new once it can. Folders that it can't look into have a / at the end.
+MADE = r"""
+import json, os
+at, listed = "/tmp/.qubane-", "/home/agent/.qubane-listed"  # its workspace, with its home folder, can be full
+def read(path):
+    with open(path, "rb") as f: return f.read().split(b"\0")[:-1]
+def write(name, lines):
+    with open(at + name, "wb") as f: f.write(b"".join(line + b"\0" for line in lines))
+def shut(path, how): return os.path.lexists(path) and not os.path.islink(path) and not os.access(path, how)
+known = next((path for path in (listed, at + "before") if os.path.exists(path)), None)
+before, now, closed = set(read(known) if known else ()), read(at + "now"), set()
+for folder, dirs, files in os.walk(b"."):
+    closed.update(os.path.join(folder, d) + b"/" for d in dirs if shut(os.path.join(folder, d), os.R_OK | os.X_OK))
+    closed.update(os.path.join(folder, f) for f in files if shut(os.path.join(folder, f), os.R_OK))
+name = lambda line: line.split(b" ", 4)[4]
+left = [line for line in now if name(line) not in closed]
+made = [name(line) for line in left if line not in before]
+write("made", made)
+write("next", left)
+hidden = tuple(c for c in closed if c.endswith(b"/"))
+gone = [n for n in {name(line) for line in before} - {name(line) for line in now} if not n.startswith(hidden)]
+print(json.dumps([len(made)] + [([n[2:].decode("utf-8", "replace") for n in sorted(names)[:20]], len(names)) if names is not None else None for names in (gone if known else None, closed)]))
 """

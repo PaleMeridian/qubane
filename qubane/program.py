@@ -2,6 +2,7 @@
 and no tools except the ones Qubane passes on, which run in the chat's container. You sign in on the company's own page: the
 program opens it, and gets the answer. Qubane never sees your password, and doesn't read what the program saves."""
 
+import concurrent.futures
 import contextlib
 import hashlib
 import json
@@ -36,6 +37,32 @@ while data := s.recv(65536):
 """
 
 
+class Once:
+    """Something that takes a while and that several want at the same time, such as starting a program. It's done once, and all
+    get what comes of it. Who doesn't want to wait any more (stopped, an event) goes, and it goes on for the others."""
+
+    def __init__(self):
+        self.lock, self.now = threading.Lock(), None
+
+    def __call__(self, work, stopped=None):
+        with self.lock:
+            if not self.now or self.now.done():
+                self.now = concurrent.futures.Future()
+                threading.Thread(target=self._do, args=(self.now, work), daemon=True).start()
+            now = self.now
+        while not concurrent.futures.wait([now], stopped and 0.1).done:
+            if stopped.is_set():
+                raise ModelError("connection", "Stopped.", final=True)
+        return now.result()
+
+    @staticmethod
+    def _do(now, work):
+        try:
+            now.set_result(work())
+        except BaseException as e:
+            now.set_exception(e)
+
+
 class Program:
     more = ()       # for tests: other arguments for docker
     short = ""      # its folder in image, and part of the names of its image and container
@@ -49,7 +76,7 @@ class Program:
         self.image = "qubane-%s:latest" % self.short
         self.folder = os.path.join(self.settings.data, self.keeps_in)
         self.container = "qubane-%s-%s" % (self.short, hashlib.sha256(self.settings.data.encode()).hexdigest()[:8])
-        self.lock, self.up = threading.Lock(), False
+        self.lock, self.up, self.begin = threading.Lock(), False, Once()
         self.signing = None   # while you sign in: {"step": "getting", "opening" or "waiting", "url", "problem", "process"}
         try:
             with open(os.path.join(self.folder, "account.json"), encoding="utf-8") as f:
@@ -62,6 +89,10 @@ class Program:
 
     def identity(self):
         return self.who
+
+    def over(self, e):
+        """Does this error say that the sign-in is over?"""
+        return e.kind == "authentication_error"
 
     # ---------------------------------------------------------------- the container
 
@@ -94,8 +125,12 @@ class Program:
     def _dns(self):
         return [a for address in self.settings.dns for a in ("--dns", address)]
 
-    def start(self):
-        """Its container, running and answering. It can reach the internet, but not your home network."""
+    def start(self, stopped=None):
+        """Its container, running and answering. It can reach the internet, but not your home network. stopped: see Once."""
+        if not self.up or not self._there():
+            self.begin(self._start, stopped)
+
+    def _start(self):
         with self.lock:
             if self.up and self._there():
                 return
@@ -199,6 +234,8 @@ class Program:
         finally:
             now["ready"].set()
             if now.get("door"):
+                with contextlib.suppress(OSError):
+                    now["door"].shutdown(socket.SHUT_RDWR)  # else the port stays taken as long as a thread waits there for somebody to come
                 now["door"].close()
 
     def _listen(self, now, name, url):

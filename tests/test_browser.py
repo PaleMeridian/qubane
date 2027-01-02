@@ -153,7 +153,7 @@ class RealBrowser(OneChat):
         self.assertEqual(self.act("script", text="innerWidth + 'x' + innerHeight"), "800x1000")
         self.assertIn("It is 400 x 700 now", self.act("resize", width=400, height=700))
         b.fit((900, 600))
-        self.assertEqual(self.act("script", text="innerWidth"), "400")  # Claude's choice stays, until it's given up
+        self.assertEqual(self.act("script", text="innerWidth"), "400")  # The model's choice stays, until it's given up
         self.assertIn("It is 900 x 600 now", self.act("resize"))
         b.fit((5000, 5000))
         self.assertEqual(self.act("script", text="innerWidth < screen.width && outerHeight < screen.height"), "true")
@@ -190,7 +190,7 @@ cd /workspace && (python3 -m http.server 8111 >/dev/null 2>&1 &) ; sleep 1""")
         self.assertLess(len(self.act("click", ref=self.ref("Now", page))), 150)
         self.assertLess(len(self.act("scroll")), 150)
         self.browsers.forget(self.cid)
-        self.assertGreater(len(self.act("scroll")), 5900)  # after a summary Claude gets the whole page once more
+        self.assertGreater(len(self.act("scroll")), 5900)  # after a summary the model gets the whole page once more
         cleared = self.act("click", ref=self.ref("Clear", page))
         self.assertTrue("+ 123" in cleared and len(cleared) < 700, cleared)
 
@@ -199,7 +199,7 @@ cd /workspace && (python3 -m http.server 8111 >/dev/null 2>&1 &) ; sleep 1""")
         name = "qubane-%s-browser" % self.cid
         info = json.loads(docker("inspect", name))[0]
         self.assertTrue(info["HostConfig"]["ReadonlyRootfs"] and info["HostConfig"]["CapDrop"] == ["ALL"] and not info["Mounts"], info["Mounts"])
-        self.assertEqual(self.out("pgrep -fa [r]emote-debugging; ls /proc | grep -c '^[0-9]' | awk '{print ($1<15)}'"), "1")  # Claude's shell can't see it
+        self.assertEqual(self.out("pgrep -fa [r]emote-debugging; ls /proc | grep -c '^[0-9]' | awk '{print ($1<15)}'"), "1")  # The model's shell can't see it
         self.assertNotIn("juggler", self.out("cat /proc/net/unix"))
         self.fails("could not be opened", "open", url="http://192.168.1.1/")
         self.fails("Only http and https", "open", url="file:///etc/passwd")
@@ -250,6 +250,97 @@ cd /workspace && (python3 -m http.server 8111 >/dev/null 2>&1 &) ; sleep 1""")
         b.take()
         self.fails("Your action was not done", "look")
         self.cancel.clear()
+
+    def soon(self, what, seconds=15):
+        end = time.time() + seconds
+        while not what():
+            self.assertLess(time.time(), end, "it didn't happen")
+            time.sleep(0.05)
+
+    def test_no_key_stays_down(self):
+        """Camoucat repeats a key that is down until it hears that it's up."""
+        self.act("open", url="localhost:8000")
+        b = self.browsers.get(self.cid)
+        value = lambda: b.evaluate(b.active, "document.querySelector('input[name=name]').value")
+        key = lambda c, **more: dict({"t": "key", "key": c, "code": "Key" + c.upper(), "v": ord(c.upper()), "text": c}, **more)
+
+        def still(before):  # long enough for it to repeat
+            time.sleep(1.5)
+            now = value()
+            time.sleep(1.5)
+            self.assertEqual((now[:len(before)], value()), (before, now))
+        at = b.evaluate(b.active, "(() => { const r = document.querySelector('input[name=name]').getBoundingClientRect(); return [r.x + 5, r.y + 5] })()")
+        click = [{"t": "down", "x": at[0], "y": at[1], "held": 1}, {"t": "up", "x": at[0], "y": at[1]}]
+        with self.subTest("the view isn't used any more"):
+            b.take()
+            b.do(click + [key("a"), {"t": "free"}])
+            still("a")
+        with self.subTest("given back"):
+            b.do([key("b")])
+            b.release()
+            still("a")
+        with self.subTest("what is on its way comes first"):
+            b.take()
+            b.do(click + [{"t": "key", "key": "a", "code": "KeyA", "v": 65, "m": 2}, {"t": "key", "key": "a", "code": "KeyA", "v": 65, "m": 2, "up": True}])
+            t = threading.Thread(target=b.do, args=([{"t": "text", "text": c} for c in "漢字漢字漢字"] + [key("z")],))
+            t.start()
+            self.soon(lambda: b.down or value())
+            b.release()
+            t.join(5)
+            still("漢字漢字漢字z")
+        with self.subTest("taken in the middle of a key of the model's"):
+            self.act("press", key="Control+a")
+            real = b._key
+
+            def slow(tab, kind, *args, **options):
+                real(tab, kind, *args, **options)
+                if kind == "keydown" and not b.human:
+                    b.take()
+            b._key = slow
+            threading.Timer(2, b.release).start()
+            self.act("press", key="q")
+            b._key = real
+            still("q")
+        with self.subTest("the mouse"):
+            b.evaluate(b.active, "addEventListener('mouseup', () => document.title = 'up')")
+            b.take()
+            b.do(click[:1])
+            b.release()
+            self.soon(lambda: b.evaluate(b.active, "document.title") == "up")
+
+    def test_a_page_that_hangs(self):
+        """Stop doesn't wait for it, and the model hears what helps."""
+        self.out("""cat > /workspace/slow.py <<'X'
+import http.server, time
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self): time.sleep(300)
+http.server.ThreadingHTTPServer(("127.0.0.1", 8200), H).serve_forever()
+X
+python3 /workspace/slow.py >/dev/null 2>&1 & sleep 1""")
+        self.act("open", url="localhost:8000/two")
+
+        def stopped(action, **given):
+            timer = threading.Timer(1.5, self.cancel.set)
+            timer.start()
+            began = time.time()
+            self.fails("Stopped before it was done", action, **given)
+            self.assertLess(time.time() - began, 3.5, action)
+            self.cancel.clear()
+        stopped("open", url="localhost:8200")
+        stopped("script", text="await new Promise(() => {})")
+        self.assertIn("second page", self.act("look"))  # those two don't hang
+        self.act("script", text="setTimeout(() => { for (;;); }, 500); 1")
+        time.sleep(1)
+        stopped("look")
+        stopped("script", text="1")
+        stopped("open", url="localhost:8000/")
+        for action, given in (("look", {}), ("open", {"url": "localhost:8000/"})):
+            began = time.time()
+            self.fails("Close its tab with the action close", action, **given)
+            self.assertLess(time.time() - began, 25)
+        self.act("close")
+        self.assertIn("Welcome", self.act("open", url="localhost:8000/"))
+        self.fails("The script didn't end within 30 seconds", "script", text="await new Promise(() => {})")
 
     def test_it_ends_with_qubane(self):
         self.act("open", url="localhost:8000")

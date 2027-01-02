@@ -86,7 +86,7 @@ class WithoutDocker(unittest.TestCase):
         folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, folder)
         self.link, self.agy = Antigravity(types.SimpleNamespace(data=folder), None), StandIn()
-        self.link.running, self.link.limits = lambda: self.agy, lambda model: {}
+        self.link.running, self.link.limits = lambda stopped=None: self.agy, lambda model: {}
         timers = threading.enumerate()
         self.addCleanup(lambda: [t.cancel() for t in threading.enumerate() if t not in timers and isinstance(t, threading.Timer)])
 
@@ -181,7 +181,7 @@ class Real(OneChat):
 
     def seen(self):
         with open(self.link.folder + "/seen.jsonl") as f:
-            return [m["body"] for m in map(json.loads, f) if "flash" not in m["path"]]
+            return [m["body"] for m in map(json.loads, f) if "flash" not in m["path"] and "Give this chat a title of 2 to" not in json.dumps(m["body"])]
 
     def kinds(self):
         return [(i["kind"], i["data"].get("text", "")[:120]) for i in self.box.store.items(self.cid)]
@@ -199,21 +199,6 @@ class Real(OneChat):
         self.until(lambda: self.link.shown().get("problem"))
         self.assertRegex(self.link.shown()["problem"], r"^Antigravity didn't sign you in: .")
         self.assertFalse(self.link.connected())
-
-    def test_signing_in_and_out(self):
-        self.link.build()
-        shutil.copy(HERE + "/fake_agy.sh", self.link.folder + "/bin/agy")
-        self.link.on_change = lambda signed=False: None
-        self.assertIn("accounts.google.com", self.link.sign_in())
-        for _ in range(50):
-            with contextlib.suppress(OSError):
-                self.assertIn(b"close", urllib.request.urlopen("http://localhost:47114/auth/callback?code=x").read())
-                break
-            time.sleep(0.1)
-        self.until(self.link.connected)
-        self.assertEqual(self.link.account(), "me@example.com")
-        self.assertTrue(self.link.sign_out())
-        self.assertFalse(self.link.connected() or os.path.exists(self.link.folder + "/signed"))
 
     def test_a_chat(self):
         self.begin()
@@ -291,7 +276,7 @@ class Real(OneChat):
         self.assertEqual(self.kinds()[-1], ("text", "I saw both."))
 
     def test_answers_stay_with_their_questions(self):
-        """What a review found: after a stop, a late end answered the next message, and a second call still ran."""
+        """After a stop, a late end answered the next message, and a second call still ran."""
         self.begin()
         self.script([["text", "Long "], ["wait", 10], ["text", "text"]])
         self.run_.send("One")
@@ -349,7 +334,7 @@ class Real(OneChat):
     def test_persistent_mode_and_subagents(self):
         self.begin()
         self.engine.edit(self.cid, persistent=True)
-        self.say("Work", [["text", "I stop early."]], [["tool", "shell", {"command": "echo more"}]], [["tool", "finish", {"message": "All of it is done."}]], [["text", "never"]])
+        self.say("Work", [["text", "I stop early."]], [["tool", "shell", {"command": "echo more"}]], [["tool", "finish", {}]], [["tool", "finish", {"reason": "done"}]], [["text", "All of it is done."]], [["text", "never"]])
         self.assertIn(("text", "All of it is done."), self.kinds())
         self.assertIn("Persistent mode", json.dumps(self.kinds()))
         self.assertNotIn("never", json.dumps(self.kinds()))

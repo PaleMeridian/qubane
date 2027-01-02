@@ -190,7 +190,7 @@ class OnThePage(test_chat.Web):
 
     def test_words_of_xai(self):
         self.go()
-        for status, body, kind, said in ((403, ENDED, "authentication_error", "sign-in is over"), (403, {"code": "x", "error": "Content violates usage guidelines."}, "permission_error", "Content violates"),
+        for status, body, kind, said in ((403, ENDED, "authentication_error", "sign-in is over"), (403, {"code": "x", "error": "Content violates usage guidelines."}, "refusal", "Content violates"),
                                          (400, {"code": "x", "error": "Invalid PNG image."}, "invalid_request_error", "Invalid PNG image."), (429, {"code": "x", "error": "Too many requests"}, "rate_limit_error", "Too many requests")):
             e = self.link.wrong({"code": body["code"], "message": body["error"]}, status)
             self.assertEqual(e.kind, kind)

@@ -1,5 +1,6 @@
 """Services that only have OpenAI's older API, Chat Completions: a stand-in that is as strict as the strictest of them."""
 
+import concurrent.futures
 import http.client
 import json
 import os
@@ -40,7 +41,7 @@ class Service:
 
             def do_GET(self):
                 fake.paths.append(self.path)
-                self.json(200, {"data": [{"id": "llama", "context_length": 32000}]}) if self.path == base + "/models" else self.json(404, {})
+                self.json(200, {"data": [{"id": "llama", "context_length": 32000}]}) if self.path.partition("?")[0] == base + "/models" else self.json(404, {})
 
             def do_POST(self):
                 fake.paths.append(self.path)
@@ -133,7 +134,10 @@ class OnThePage(test_chat.Web):
         self.assertIn("can't see pictures", json.dumps(self.old.requests[-1]))
         self.old.refuse = {"tools": "llama does not support tools"}
         self.say_to("And?")
-        self.assertIn("does not support tools", self.items("error")[-1]["text"])
+        self.assertIn("This model can't use tools", self.items("error")[-1]["text"])
+        self.old.refuse = {"tools": "tool_choice is not supported"}  # this is about something else
+        self.say_to("And?")
+        self.assertIn("tool_choice", self.items("error")[-1]["text"])
 
     def test_addresses(self):
         for base, given in (("/v1", "/v1/"), ("/v1", ""), ("/v1beta/openai", "/v1beta/openai/"), ("/api/paas/v4", "/api/paas/v4"), ("/openai/v1", "/openai")):
@@ -174,6 +178,29 @@ class OnThePage(test_chat.Web):
             self.assertEqual(set(have(state).values()), {32000})
             self.assertEqual(self.app.links.room(sid + ":llama"), 32000)
 
+    def test_a_service_that_wants_reasoning_with_each_reply(self):
+        """As DeepSeek does: a chat that another model answered before must go on there as well."""
+        self.say("Hi", [("think", "Hm"), ("tool", "shell", {"command": "ls"})], [("text", "Hello")])
+        self.add()
+        handler = self.old.server.RequestHandlerClass
+        stream = handler.stream
+
+        def strict(h, deltas, why):
+            replies = [m for m in self.old.requests[-1]["messages"] if m["role"] == "assistant"] if deltas != [{"content": "A title"}] else []
+            if deltas == ["no"] or not all(m.get("reasoning_content") for m in replies):
+                said = "It broke" if deltas == ["no"] else "The `reasoning_content` in the thinking mode must be passed back to the API."
+                return h.json(400, {"error": {"message": said, "type": "invalid_request_error", "param": None, "code": "invalid_request_error"}})
+            stream(h, deltas, why)
+        handler.stream = strict
+        self.say_to("And you?", [{"content": "never sent"}], [{"reasoning_content": "Mine."}, {"content": "Me too"}])
+        self.assertEqual((self.items("error"), self.items("text")[-1]["text"]), ([], "Me too"))
+        self.say_to("Again", [{"content": "Yes"}])
+        self.assertEqual([m["reasoning_content"] for m in self.old.requests[-1]["messages"] if m["role"] == "assistant"], [" ", " ", "Mine."])
+        self.assertEqual(len(self.old.requests), 3)  # it's only refused once
+        self.say_to("Once more", ["no"])
+        self.say_to("And now?", [{"content": "Fine"}])  # after one that got no reply
+        self.assertEqual(self.items("text")[-1]["text"], "Fine")
+
     def test_removing_it(self):
         """Nothing keeps pointing at it."""
         link = self.add()
@@ -183,6 +210,59 @@ class OnThePage(test_chat.Web):
         self.assertEqual((self.settings.agent_models, self.settings.web_model), ([""], ""))
         self.say_to("Hi")
         self.assertIn("was removed. Choose another model", self.items("error")[-1]["text"])
+
+    def test_the_address_of_a_request(self):
+        """Many services show that one, and not where their API begins."""
+        for base, given in (("/v1", "/v1/chat/completions"), ("/v1", "/v1/responses/"), ("/v1", "/v1/models"), ("/v1beta/openai", "/v1beta/openai/chat/completions"), ("/v1beta/openai", "/v1beta/openai/models")):
+            link = self.add(base, given)
+            self.assertEqual(link.url, self.old.url + base, given)
+        for base in ("/v1", "/openai/v1/"):
+            status, said, _ = self.ask("POST", "/api/services", {"kind": "openai", "name": "", "url": self.old.url + "/wrong" + base, "key": ""})
+            self.assertEqual((status, said["error"]), (502, "There is no list of models at this address. Is it right?"))
+
+    def test_a_web_page(self):
+        self.old = Service()
+        self.addCleanup(self.old.close)
+
+        def page(h):
+            h.send_response(200)
+            h.send_header("content-length", "15")
+            h.end_headers()
+            h.wfile.write(b"<html>Hi</html>")
+        self.old.server.RequestHandlerClass.do_GET = page
+        for kind in ("openai", "anthropic"):
+            self.assertEqual(self.ask("POST", "/api/services", {"kind": kind, "name": "", "url": self.old.url, "key": ""})[1]["error"], "There is no list of models at this address. Is it right?")
+
+    def test_the_other_kind(self):
+        """A service whose models are there, but which isn't asked in the way that was chosen."""
+        self.old = Service()
+        self.addCleanup(self.old.close)
+        works = lambda kind, url: self.ask("POST", "/api/services", {"kind": kind, "name": "", "url": url, "key": ""})
+        status, said, _ = works("anthropic", self.old.url)
+        self.assertEqual((status, said["error"]), (502, 'This service works like OpenAI. Choose that under "Works like".'))
+        self.assertEqual(self.old.requests, [])  # nothing that costs something
+        answer = self.old.server.RequestHandlerClass.do_POST
+
+        def like_anthropic(h):
+            size = int(h.headers["content-length"])
+            if h.path != "/v1/messages":
+                h.rfile.read(size)
+                return h.json(404, {"detail": "Not Found"})
+            self.assertEqual(h.rfile.read(size), b"{}")
+            h.json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "messages: Field required"}})
+        self.old.server.RequestHandlerClass.do_POST = like_anthropic
+        self.assertIn("works like Anthropic", works("openai", self.old.url)[1]["error"])
+        self.assertEqual(works("anthropic", self.old.url + "/v1/messages")[0], 200)
+        self.old.server.RequestHandlerClass.do_POST = answer
+        self.assertEqual(works("openai", self.old.url)[0], 200)
+
+    def test_it_can_not_tell_whether_it_has_messages(self):
+        """Then it's connected: better one that turns out not to work than one that can't be added."""
+        for status, body, there in ((500, {}, 200), (401, {}, 200), (404, {"type": "error", "error": {"type": "not_found_error", "message": "model: "}}, 200), (200, {"error": "Unexpected endpoint"}, 502), (404, {}, 502)):
+            self.old = Service()
+            self.addCleanup(self.old.close)
+            self.old.server.RequestHandlerClass.do_POST = lambda h: (h.rfile.read(int(h.headers["content-length"])), h.json(status, body))
+            self.assertEqual(self.ask("POST", "/api/services", {"kind": "anthropic", "name": "", "url": self.old.url, "key": ""})[0], there, (status, body))
 
     def test_neither(self):
         self.old = Service("/v1")
@@ -231,8 +311,8 @@ class Odd(unittest.TestCase):
         link.waits, link.old = (0.05, 0.05), old
         return link
 
-    def ask(self, link):
-        body = {"model": "m", "system": "s", "max_tokens": 1000, "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}], "tools": [], "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}, "by": "x"}
+    def ask(self, link, content=None):
+        body = {"model": "m", "system": "s", "max_tokens": 1000, "messages": [{"role": "user", "content": content or [{"type": "text", "text": "Hi"}]}], "tools": [], "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}, "by": "x"}
         return "".join(e["delta"].get("text", "") for e in link.stream(body, "s") if e["type"] == "content_block_delta")
 
     def fails(self, link):
@@ -254,26 +334,32 @@ class Odd(unittest.TestCase):
             self.assertEqual((self.ask(link), self.ask(link)), ("Hello", "Hello"), loading)
             self.assertEqual((link.old, seen[-2:]), (True, ["/chat/completions"] * 2))
 
-    def test_two_chats_find_out_together_what_it_has(self):
-        both = threading.Barrier(2)
+    def test_two_requests_find_out_together_what_it_does_not_take(self):
+        """Only one of them learns it. The other one mustn't take it for something else, such as that there is no Responses."""
+        PICTURE = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": RED}}
+        fields = (("include", 400, {"error": {"message": "`include` is not supported", "param": "include"}}), ("prompt_cache_key", 400, {"error": {"message": "`prompt_cache_key` is not supported", "param": "prompt_cache_key"}}),
+                  ("summary", 400, {"error": {"message": "reasoning.summary is not supported", "param": "reasoning.summary"}}), ("effort", 400, {"error": {"message": "reasoning.effort is not supported", "param": "reasoning.effort"}}),
+                  ("input_image", 404, {"error": {"message": "No endpoints found that support image input", "code": 404}}), ("input_image", 500, {"error": {"message": "image input is not supported - hint: mmproj", "code": 500}}))
+        for word, status, error in fields:
+            both, paths = threading.Barrier(2), []
 
-        def answer(h, body):
-            if h.path == "/chat/completions":
-                return h.says()
-            if body:
-                time.sleep(0.3 * both.wait(5))  # one hears of it after the other one has drawn its conclusions
-            h.json(404, {"error": "Unexpected endpoint"})
-        link, got = self.service(answer, old=False), []
-
-        def one():
-            try:
-                got.append(self.ask(link))
-            except ModelError as e:
-                got.append(str(e))
-        threads = [threading.Thread(target=one) for _ in range(2)]
-        [t.start() for t in threads]
-        [t.join() for t in threads]
-        self.assertEqual(got, ["Hello", "Hello"])
+            def answer(h, body):
+                if not body:
+                    return h.json(400, {"error": {"message": "model is required"}})
+                paths.append(h.path)
+                if '"%s"' % word in json.dumps(body):
+                    both.wait(5)  # each is on its way before the other hears anything
+                    return h.json(status, error)
+                h.says({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message"}}, {"type": "response.output_text.delta", "output_index": 0, "delta": "Hello"},
+                       {"type": "response.completed", "response": {}})
+            link = self.service(answer)
+            link.waits = ()
+            if status != 400:  # after these, it's first asked in the other way, as long as no reply came
+                link.old, link.sure = False, True
+            content = [{"type": "text", "text": "Hi"}] + [PICTURE] * (word == "input_image")
+            with concurrent.futures.ThreadPoolExecutor(2) as at_once:
+                said = [f.result() for f in [at_once.submit(self.ask, link, content) for _ in range(2)]]
+            self.assertEqual((said, paths, link.old), (["Hello"] * 2, ["/responses"] * 4, False), (word, status))
 
     def test_no_responses_and_no_clear_word_about_it(self):
         """Many services answer 403 or something else for what they don't have. Chat Completions works there all the same."""
@@ -307,18 +393,71 @@ class Odd(unittest.TestCase):
                 self.assertLess(len(seen), 12)
             self.assertIn("/responses", seen[-4:])
 
-    def test_one_with_responses_stays_there(self):
-        """A refusal later, such as for one model, doesn't change what it has."""
+    HELLO = ({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "content": [{"type": "output_text", "text": "Hello"}]}}, {"type": "response.completed", "response": {}})
+
+    def test_a_first_request_that_is_wrong_in_itself(self):
+        """The service has Responses. One refusal, in both ways, doesn't mean that it doesn't."""
+        wrong, seen = [True], []
+
         def answer(h, body):
-            if body.get("model") == "m" or not body:
-                return h.says({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "content": [{"type": "output_text", "text": "Hello"}]}}, {"type": "response.completed", "response": {}})
-            h.json(403, {"error": {"message": "Not for you"}})
+            seen.append(h.path)
+            if wrong[0] or not body:
+                return h.json(400, {"error": {"message": "Something else is wrong"}})
+            h.says(*self.HELLO) if h.path == "/responses" else h.says()
+        link = self.service(answer)
+        self.assertIn("Something else", str(self.fails(link)))
+        self.assertIn("/chat/completions", seen)
+        wrong[0] = False
+        self.assertEqual((self.ask(link), link.old, seen[-1]), ("Hello", False, "/responses"))
+
+    def test_reasoning_from_before_it_had_responses(self):
+        """After an update, a service can have both. What was kept from Chat Completions isn't an item there."""
+        def answer(h, body):
+            if not body or not all("type" in i for i in body["input"]):
+                return h.json(400, {"error": {"message": "Cannot determine type of 'item'"}})
+            h.says(*self.HELLO)
         link = self.service(answer)
         self.assertEqual(self.ask(link), "Hello")
-        body = {"model": "other", "system": "s", "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}], "output_config": {"effort": "high"}}
-        with self.assertRaisesRegex(ModelError, "Not for you"):
-            list(link.stream(body, "s"))
-        self.assertEqual((link.old, self.ask(link)), (False, "Hello"))
+        text = lambda role, *blocks: {"role": role, "content": [*blocks, {"type": "text", "text": "Hi"}]}
+        body = {"model": "m", "system": "s", "messages": [text("user"), text("assistant", {"type": "kept", "by": "x", "block": {"reasoning_content": "Hm"}}), text("user")], "output_config": {"effort": "high"}, "by": "x"}
+        self.assertEqual("".join(e["delta"].get("text", "") for e in link.stream(body, "s") if e["type"] == "content_block_delta"), "Hello")
+
+    def test_reasoning_that_is_not_encrypted(self):
+        """vLLM and llama.cpp show it as it is, and want it back in the same form. One that doesn't take it back is asked without it."""
+        item = {"type": "reasoning", "id": "rs_1", "summary": [], "content": [{"type": "reasoning_text", "text": "Hm"}], "encrypted_content": "", "status": "completed"}
+        for takes in (True, False):
+            sent = []
+
+            def answer(h, body):
+                sent.append([i for i in body.get("input", ()) if i["type"] == "reasoning"])
+                if not body or sent[-1] and not takes:
+                    return h.json(400, {"error": {"message": "Invalid value in input"}})
+                h.says({"type": "response.output_item.added", "output_index": 0, "item": dict(item, content=[])}, {"type": "response.reasoning_text.delta", "output_index": 0, "delta": "Hm"},
+                       {"type": "response.output_item.done", "output_index": 0, "item": item}, {"type": "response.output_item.done", "output_index": 1, "item": self.HELLO[0]["item"]}, self.HELLO[1])
+            link = self.service(answer)
+            text = {"type": "text", "text": "Hi"}
+            body = {"model": "m", "system": "s", "messages": [{"role": "user", "content": [text]}], "output_config": {"effort": "high"}, "by": "x"}
+            kept = [e["kept"] for e in link.stream(body, "s") if e.get("kept")][0]
+            body["messages"] += [{"role": "assistant", "content": [{"type": "kept", "by": "x", "block": kept}, text]}, {"role": "user", "content": [text]}]
+            self.assertEqual("".join(e["delta"].get("text", "") for e in link.stream(body, "s") if e["type"] == "content_block_delta"), "Hello")
+            back = {"type": "reasoning", "summary": [], "content": item["content"]}
+            self.assertEqual(sent[2:], [[back]] if takes else [[back], []])  # after the question what it has, and the first request
+
+    def test_reasoning_that_comes_twice(self):
+        """Coral and others send the same text as reasoning and as its summary, in pieces that aren't always cut at the same place."""
+        said, raw, summed = "The user says the default", "response.reasoning_text.delta", "response.reasoning_summary_text.delta"
+        item = {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": said}], "content": [{"type": "reasoning_text", "text": said}]}
+        for pieces in ([(raw, "The"), (summed, "The"), (raw, " user says"), (summed, " user says"), (raw, " the default"), (summed, " the default")],
+                       [(summed, "The user"), (raw, "The"), (raw, " user says"), (summed, " says the"), (raw, " the default"), (summed, " default")], [(raw, said), (summed, said)]):
+            with self.subTest(pieces):
+                def answer(h, body):
+                    h.says({"type": "response.output_item.added", "output_index": 0, "item": dict(item, summary=[], content=[])}, {"type": "response.reasoning_summary_part.added", "output_index": 0},
+                           *({"type": kind, "output_index": 0, "delta": text} for kind, text in pieces),
+                           {"type": "response.output_item.done", "output_index": 0, "item": item}, {"type": "response.output_item.done", "output_index": 1, "item": self.HELLO[0]["item"]}, self.HELLO[1])
+                body = {"model": "m", "system": "s", "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}], "output_config": {"effort": "high"}, "by": "x"}
+                events = list(self.service(answer).stream(body, "s"))
+                self.assertEqual("".join(e["delta"].get("thinking", "") for e in events if e["type"] == "content_block_delta"), said)
+                self.assertEqual([e["kept"] for e in events if e.get("kept")], [{"type": "reasoning", "summary": [], "content": item["content"]}])
 
     def test_what_it_has_is_asked_once(self):
         """Also when it answers the empty question with an error of its own."""
@@ -360,6 +499,34 @@ class Odd(unittest.TestCase):
             with self.assertLogs("qubane"):
                 e = self.fails(self.service(lambda h, body: h.says(event), kind, old))
             self.assertEqual((e.kind, "can't be understood" in str(e)), ("connection", True), e)
+
+    def test_too_long_in_other_words(self):
+        """Each service says it differently. The chat can only be summarized when that's understood. What is about something else stays as it is."""
+        long = ("request (9842 tokens) exceeds the available context size (9259 tokens), try increasing it", "Context size has been exceeded.", "This model's maximum context length is 8192 tokens. However, you requested 9000 tokens (8500 in the messages, 500 in the completion).",
+                "The decoder prompt (length 40000) is longer than the maximum model length of 32768. Make sure that `max_model_len` is no smaller than the number of text tokens plus multimodal tokens. For image inputs, the number of image tokens depends on the number of images",
+                "The engine prompt length 40000 exceeds the max_model_len 32768. Please reduce prompt.", "The input token count (1196265) exceeds the maximum number of tokens allowed (1048576).", "This model's maximum prompt length is 131072 but the request contains 537812 tokens.",
+                "Invalid request: Your request exceeded model token limit: 262144 (requested: 291351)", "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000", "the input length exceeds the context length", "Requested input length 600010 exceeds maximum input length 131071",
+                "Range of input length should be [1, 129024]", "Prompt exceeds max length", "Input validation error: `inputs` tokens + `max_new_tokens` must be <= 131073. Given: 600035 `inputs` tokens and 16 `max_new_tokens`")
+        other = ("max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens for claude-x", "max_tokens is too large: 64000. This model supports at most 16384 completion tokens", "`max_tokens` must be less than or equal to `8192`, the maximum value for `max_tokens` is less than the `context_window` for this model",
+                 "'max_tokens' or 'max_completion_tokens' is too large: 64000. This model's maximum context length is 32768 tokens and your request has 100 input tokens", "Rate limit reached for m on tokens per min (TPM): Limit 30000, Used 22999, Requested 12528.", "Too many tokens per minute", "Too many tokens, please wait before trying again.",
+                 "Too many requests", "messages.0.content.1.image.source.base64.data: At least one of the image dimensions exceed max allowed size: 8000 pixels", "image exceeds 10 MB maximum: 12000000 bytes > 10485760 bytes", "The number of image tokens (9000) exceeds the maximum allowed", "Request exceeds the maximum size")
+        said, status = [""], [400]
+        for kind in (OpenAI, Anthropic):
+            link = self.service(lambda h, body: h.json(status[0] if body else 400, {"error": said[0]}), kind, old=False)
+            for texts, is_long in ((long, True), (other, False)):
+                for text in texts:
+                    for status[0] in (400,) if is_long else (400, 429):
+                        said[0] = {"message": text, "type": "invalid_request_error" if status[0] == 400 else "rate_limit_error"}
+                        with self.subTest(text, kind=kind.kind, status=status[0]):
+                            self.assertEqual("prompt is too long" in str(self.fails(link)), is_long)
+            status[0], said[0] = 400, {"code": 400, "type": "exceed_context_size_error", "message": "too much"}
+            self.assertIn("prompt is too long", str(self.fails(link)))
+        event = {"type": "error", "error": {"type": "api_error", "code": 500, "message": "Context size has been exceeded."}}  # in a stream
+        for kind in (OpenAI, Anthropic):
+            self.assertIn("prompt is too long", str(self.fails(self.service(lambda h, body: h.says(event), kind, old=False))))
+
+    def test_how_much_llama_cpp_holds(self):
+        self.assertEqual([llm.window(m) for m in ({"id": "a", "meta": {"n_ctx": 32768, "n_ctx_train": 262144}}, {"id": "a", "meta": None}, {"id": "a", "context_length": 9000, "meta": {"n_ctx": 0}})], [32768, None, 9000])
 
     def test_numbers_as_codes_in_the_middle(self):
         for code, kind in ((500, "api_error"), ("503", "overloaded_error"), (429, "rate_limit_error"), (400, "invalid_request_error")):

@@ -3,6 +3,6 @@
 *.png binary
 *.ico binary
 *.woff2 binary
-*.ttf binary
+*.webp binary
 *.pfb binary
 *.bcmap binary

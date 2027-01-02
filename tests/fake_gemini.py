@@ -26,7 +26,7 @@ class Handler(BaseHTTPRequestHandler):
                     state.update(script=json.load(f), at=at)
             with open(SEEN, "a", encoding="utf-8") as f:
                 f.write(json.dumps({"path": self.path, "body": body}) + "\n")
-            reply = [["text", "A fitting title"]] if "flash" in self.path else state["script"].pop(0) if state["script"] else [["text", "Done."]]
+            reply = [["text", "A fitting title"]] if "flash" in self.path or "Give this chat a title of 2 to" in json.dumps(body) else state["script"].pop(0) if state["script"] else [["text", "Done."]]
         if reply[0][0] == "error":
             self.send_response(reply[0][1])
             self.send_header("content-type", "application/json")

@@ -1,6 +1,6 @@
 """Runs the chats. Each chat has at most one turn going, in a thread of its own. The page only watches.
 
-Two records are kept: what Claude was sent and answered ("sent", which never changes, so a request can be
+Two records are kept: what the model was sent and answered ("sent", which never changes, so a request can be
 repeated exactly), and what the page shows ("items")."""
 
 import base64
@@ -20,11 +20,11 @@ import time
 from . import tools as T
 from .agents import Team
 from .browser import Browsers
-from .llm import NO_REPLY, PASSING, ModelError, as_text, shorter
+from .llm import EFFORTS, NO_REPLY, OFF, PASSING, ModelError, as_text, shorter, is_message, without_blocked
 from .mcp import Servers
 from .memory import Buckets
 from .preview import kind_of
-from .sandbox import NeedsConfirmation, SandboxError, gpu_here
+from .sandbox import SandboxError, gpu_here
 from .schedule import Schedule, clock, span, when
 from .skills import tidy
 
@@ -37,6 +37,7 @@ SUMMARY = """Write a summary of this conversation. It will replace the conversat
 - what is unfinished, and the very next step
 Write only the summary."""
 AFTER_SUMMARY = "The conversation so far was summarized to save space. The files are all still there. This is your summary:\n\n%s"
+CAME_LAST, REPORTS = "This came last.", ("[The subagent ", "[About the subagent ", "[Your background command ", "[Qubane was closed while your background")
 TITLE = "Give this chat a title of 2 to 6 words, in the language of the message. No quotes, no period. Reply with only the title."
 REMINDERS = 5   # after this many in a row without a tool call in between, persistent mode gives up
 MORE = "[The other agent says this now, while you are working. Take it into account right away, in your next step.]"
@@ -44,11 +45,10 @@ NOW = "[The user says this now, while you are working. Take it into account righ
 BACK, FILES_STAY = "[The user went back to this point of the conversation", "what you changed then is still changed: files, memory, scheduled tasks, and what you did with MCP servers."
 CHANGING = ("shell", "write", "edit", "install_packages", "spawn_agent", "memory", "schedule", "mcp")  # tools that can leave something behind
 CUTS = 3        # how often Qubane goes on by itself when a reply reaches the output limit. Claude Code already did so 3 times each
-NAPS = (15, 30, 60, 120, 300, 900)  # seconds between tries in persistent mode, when Claude can't be reached. The last one again and again
+NAPS = (15, 30, 60, 120, 300, 900)  # seconds between tries in persistent mode, when the model can't be reached. The last one again and again
 APART = 2       # seconds between chats that go on by themselves when Qubane starts
-CLOSED = "Qubane was closed while Claude was working."
+CLOSED = "Qubane was closed while the model was working."
 WRITING = "[Qubane was closed while you were writing, so your last message may be incomplete. It runs again now. Go on with the task.]"
-MESSAGE = re.compile(r'"message"\s*:\s*"((?:[^"\\]|\\u[0-9a-fA-F]{4}|\\["\\/bfnrt])*)')  # as far as it has arrived
 SHOWN = 100000  # no more characters of one command's output than this go to the page while it runs
 
 
@@ -97,7 +97,11 @@ class Engine:
         self.box, self.links, self.store, self.settings = box, links, box.store, box.settings
         self.bus, self.tools, self.runs = Bus(), T.Tools(box, links), {}
         links.on_change, links.on_spent, links.store = self.links_changed, self.tell_links, self.store
+        links.on_signed = self.signed_in
         self.starting, self.closing = True, threading.Event()
+        self.steady = time.time()  # since when the clock wasn't set
+        self.began = time.clock_gettime(time.CLOCK_BOOTTIME)
+        self.looked = self.steady, self.began
         self.browsers = Browsers(box)
         self.browsers.on_change = lambda cid: threading.Thread(target=self.changed, args=(cid,), daemon=True).start()  # it may come while a container is locked
         self.given = {}  # untouched chats, and when a tab got them
@@ -107,14 +111,23 @@ class Engine:
         for item in self.store.held():  # its window is gone
             item["data"]["held"] = False
             self.store.save_item(item)
-        chats, self.left = self.store.chats(), []  # left: the chats that go on by themselves
+        if not self.settings.model and self.store.chats():  # 1.0.0 began with this one, without writing it down
+            self.settings.save({"model": "claude-opus-5-6"})
+        links.settle()
+        chats, self.left, self.cut = self.store.chats(), [], []  # left: the chats that go on by themselves. cut: all that were at work
         for chat in chats:
+            if not chat["model"] and chat["talked"] != chat["created"]:  # made in the terminal with 1.0.0
+                self.store.update(chat["id"], model=links.full(chat["wrote"] or self.settings.model))
             if chat["working"]:
                 self._recover(chat["id"])
         for chat in chats:
             if not chat["parent"] and self.goes_on(chat) and (self.run(chat["id"]).team.left or self.store.chat(chat["id"])["working"]):
                 self.left.append(chat["id"])
         self.starting = False
+        self._tidy()
+
+    def _tidy(self):
+        threading.Thread(target=self.links.tidy, args=(lambda session: self.store.chat(session.removeprefix("qubane-")),), daemon=True).start()
 
     def run(self, cid):
         with self.bus.lock:
@@ -125,6 +138,7 @@ class Engine:
 
     def _recover(self, cid):
         """Qubane was closed or crashed in the middle of a turn: leave everything so that it can go on."""
+        self.cut.append(cid)
         run, chat = self.run(cid), self.store.chat(cid)
         open_calls, rows = run.calls_without_results(), self.store.sent(cid, chat["segment"])
         for item in self.store.items(cid):
@@ -133,13 +147,10 @@ class Engine:
                 self.store.save_item(item)
         run.add_pending([{"type": "tool_result", "tool_use_id": c["id"], "is_error": True, "content": "Qubane was closed while this ran. Whether it finished is unknown."}
                          for c in open_calls])
-        said = [b for b in run.pending() + (rows[-1]["content"] if rows and rows[-1]["role"] == "user" else []) if b["type"] == "tool_result" or b.get("wake") or b.get("end_turn")]
-        if said and all(b.get("end_turn") for b in said) and not run._waiting():  # it had called finish
-            return self.store.update(cid, working=0)
         goes_on = self.goes_on(chat) and chat["working"] == 1
         self.store.update(cid, working=int(goes_on and not run.parent))
         if goes_on:
-            self.store.add_item(cid, "notice", {"text": CLOSED + " Claude goes on by itself now."})
+            self.store.add_item(cid, "notice", {"text": CLOSED + " The model goes on by itself now."})
             if not run.parent and not run._something() and rows and rows[-1]["role"] == "assistant":
                 run.add_pending([{"type": "text", "text": WRITING, "wake": True}])
         else:
@@ -156,6 +167,7 @@ class Engine:
     def go_on(self):
         """Chats in persistent mode that were at work when Qubane was closed go on. One after the other, or all of them would ask
         their models and start their containers at once."""
+        self.clear_up()
         for n, cid in enumerate(self.left):
             if n and self.closing.wait(APART):
                 return
@@ -165,12 +177,29 @@ class Engine:
             except Exception:
                 log.exception("chat %s doesn't go on", cid)
 
+    def clear_up(self):
+        """After a crash, commands may still run, and what they changed in folders with review wasn't counted."""
+        running = set()
+        try:
+            for chat in self.box.list():
+                if chat["running"]:
+                    running.add(chat["id"])
+                    self.box.end_left(chat["id"], self.began)
+        except Exception as e:  # such as Docker, which isn't there yet
+            log.warning("commands that may still run: %s", e)
+        for cid in running.union(self.cut):
+            try:
+                if any(f["level"] == "review" for f in self.store.folders(cid)):
+                    self.run(cid).count_changes(self.box.note_changes(cid))
+            except Exception as e:  # it was deleted meanwhile, for example
+                log.warning("the changes of chat %s could not be counted: %s", cid, e)
+
     def close(self):
         """Qubane ends."""
         self.closing.set()
         runs = list(self.runs.values())
         for run in runs:
-            run.team.close()  # so that no other one starts, and Claude hears later that Qubane was closed
+            run.team.close()  # so that no other one starts, and the model hears later that Qubane was closed
         for run in runs:  # all of them first, because the PC may not wait for long
             with contextlib.suppress(Exception):
                 run.stop(closing=True)
@@ -189,7 +218,7 @@ class Engine:
                 "model": self.links.full(chat["model"] or s.model), "effort": chat["effort"] or s.effort,
                 "tools_off": json.loads(chat["tools_off"]) if chat["tools_off"] else s.tools_off,
                 "folders": [dict({k: f[k] for k in ("name", "kind", "level")}, path=self.box.real_path(f), changes=run.changes.get(f["name"], 0) if run else 0, gone=bool(run and (f["name"] in run.not_shared or f["name"] in run.shown_gone))) for f in self.store.folders(cid)],
-                "persistent": bool(chat["persistent"]), "gpu": bool(chat["gpu"]), "offline": self.box.offline(cid), "servers": list(json.loads(chat["servers"] or "{}")), "quiet": round(time.time() - run.since, 1) if run and run.state != "idle" else 0, "tokens": chat["tokens"], "browser": self.browsers.info(cid), "expired": chat["state"] == "expired",
+                "persistent": bool(chat["persistent"]), "gpu": bool(chat["gpu"]), "memory_gb": chat["memory_gb"], "cpus": chat["cpus"], "workspace_gb": chat["workspace_gb"], "bits32": self.box.bits32(cid), "offline": self.box.offline(cid), "servers": list(json.loads(chat["servers"] or "{}")), "quiet": round(time.time() - run.since, 1) if run and run.state != "idle" else 0, "tokens": chat["tokens"], "browser": self.browsers.info(cid), "expired": chat["state"] == "expired",
                 "memory": [b["id"] for b in self.buckets.of(cid)] if not chat["parent"] else [], "pinned": bool(chat["pinned"]), "place": chat["place"], "cost": round(self.store.cost(cid), 4), "unused": self._unused(chat)}
 
     def _unused(self, chat):
@@ -209,26 +238,46 @@ class Engine:
             return {"seq": self.bus.seq, "chat": self.chat_info(self.box.chat(cid)), "items": items}
 
     def links_changed(self):
-        """A connection was made or lost, or has other models. Chats that nobody has answered yet go to one that is there."""
-        there = lambda model: (link := self.links.link(model)) and link.connected()
+        """A connection was made or lost, or has other models. Chats in which nothing was ever sent go to one that is there. The
+        others stay, because what you wrote for one service is nothing for another one that you didn't choose."""
+        there = self.links.offered
         if there(self.settings.model):
-            for chat in self.store.chats():
-                if chat["model"] and not chat["parent"] and not chat["wrote"] and not there(chat["model"]):
-                    self.store.update(chat["id"], model=self.settings.model)
-                    self.changed(chat["id"])
+            with self.bus.lock:  # so that none is sent anything meanwhile
+                for chat in self.store.chats():
+                    if chat["model"] and not chat["parent"] and chat["talked"] == chat["created"] and not there(chat["model"]) and not self.store.tasks(chat=chat["id"]):
+                        self.store.update(chat["id"], model=self.settings.model)
+                        self.changed(chat["id"])
         self.tell_links()
         with self.bus.lock:  # so that none is just about to rest
             for run in self.runs.values():  # the spending limit that it waits for may be another one now
                 if run.state == "resting" and run.limited:
                     run.wake.set()
 
+    def signed_in(self, name):
+        """Chats in persistent mode that ended because this connection had no sign-in go on."""
+        for chat in self.store.chats():
+            if self.links.split(chat["model"] or self.settings.model)[0] == name:
+                self._connected(chat)
+
+    def _connected(self, chat):
+        """The model of this chat can be asked now. In persistent mode it goes on if it ended because that wasn't so, unless something came after that."""
+        if chat["persistent"] and not chat["parent"] and not chat["halted"]:
+            last = next((i for i in reversed(self.store.items(chat["id"])) if i["data"].get("state") != "waiting"), None)
+            if last and last["kind"] == "error" and last["data"].get("signed_out") and last["data"].get("retry"):
+                with contextlib.suppress(SandboxError):  # it was deleted, or works already
+                    self.run(chat["id"]).retry()
+
     def tell_links(self):
         with self.bus.lock:
-            self.bus.send({"type": "links", "chat": None, "links": self.links.shown(), "models": self.links.models(), "model": self.links.full(self.settings.model)})
+            self.bus.send({"type": "links", "chat": None, "links": self.links.shown(), "models": self.links.models(), "chosen": self.links.chosen()})
 
     def images_changed(self):
         with self.bus.lock:
             self.bus.send({"type": "getting", "chat": None, "getting": self.box.images.shown()})
+
+    def count(self, cid):
+        """After something may have changed files in this chat's container."""
+        self.run(cid).count_changes(self.box.note_changes(cid))
 
     def check_folders(self, cid):
         """Look whether the shared folders are still where they were, for showing it."""
@@ -253,11 +302,34 @@ class Engine:
             unused = [c["id"] for c in self.store.chats() if not c["parent"] and self._unused(c)] if reuse else []
             cid = have if have in unused else next((c for c in unused if time.time() - self.given.get(c, 0) > 43200), None)
             cid = cid or self.store.new_chat("New chat", titled=0)
-            s = self.settings
             self.given[cid] = time.time()
-            self.store.update(cid, model=s.model, effort=s.effort, tools_off=json.dumps(s.tools_off), persistent=0, offline=0, gpu=int(s.gpu), servers=self.servers.new_chat())
+            self.store.update(cid, persistent=0, offline=0, **self._for_new())
         self.changed(cid)
         return cid
+
+    def _for_new(self):
+        s = self.settings
+        return {"model": s.model, "effort": s.effort, "tools_off": json.dumps(s.tools_off), "gpu": int(s.gpu), "servers": self.servers.new_chat()}
+
+    @contextlib.contextmanager
+    def new_defaults(self):
+        """What is set for new chats changes in here. Untouched chats that are open take it over, except where you chose something else."""
+        before = self._for_new()
+        yield
+        now = self._for_new()
+        if now == before:
+            return
+        def each(name, chat):  # for tools and servers one by one
+            was, new, has = (json.loads(v) for v in (before[name], now[name], chat[name] or "null"))
+            if has is None:
+                return now[name]
+            kept = [k for k in has if k not in was or k in new] + [k for k in new if k not in has and k not in was]
+            return json.dumps(kept if name == "tools_off" else {k: has.get(k, []) for k in kept})
+        with self.bus.lock:
+            for chat in self.store.chats():
+                if not chat["parent"] and self._unused(chat):
+                    self.store.update(chat["id"], tools_off=each("tools_off", chat), servers=each("servers", chat), **{k: now[k] for k in ("model", "effort", "gpu") if chat[k] == before[k]})
+                    self.changed(chat["id"])
 
     def copy_chat(self, cid, name):
         """A new chat for one run of a scheduled task, set up like the chat the task belongs to. They share a folder on the page."""
@@ -265,35 +337,43 @@ class Engine:
         with self.bus.lock:
             place = next((p["id"] for p in self.store.places() if p["name"] == " ".join(name.split())[:60].strip()), None) or self.set_place(name)
             new = self.store.new_chat("%s, %s" % (name, time.strftime("%d %b %H:%M").lstrip("0")), titled=1)
-            self.store.update(new, model=old["model"], effort=old["effort"], tools_off=old["tools_off"], gpu=old["gpu"], offline=old["offline"], servers=json.dumps({k: [] for k in json.loads(old["servers"] or "{}")}), place=place)
+            self.store.update(new, model=old["model"], effort=old["effort"], tools_off=old["tools_off"], gpu=old["gpu"], memory_gb=old["memory_gb"], cpus=old["cpus"], workspace_gb=old["workspace_gb"], bits32=old["bits32"], offline=old["offline"], servers=json.dumps({k: [] for k in json.loads(old["servers"] or "{}")}), place=place, talked=time.time())  # it's about to begin
             for f in self.store.folders(cid):
                 self.store.add_folder(new, f["name"], f["kind"], f["path"], f["level"])
         self.changed(new)
         return new
 
+    def _gone(self, chats):
+        with self.bus.lock:
+            for c in chats:
+                self.runs.pop(c, None)
+                self.bus.send({"type": "gone", "chat": c})
+
     def delete(self, cid, keep_archive=True):
-        run = self.run(cid)
-        run.team.close()
+        place, chats = self.box.chat(cid)["place"], [cid]
         try:
-            run.stop(wait=20)
-            if self.apps:
-                self.apps.close(cid)
-            if self.terminals:
-                self.terminals.close(cid)
-            self.browsers.close(cid)
-            self.servers.shut(cid=cid)
-            for child in self.store.children(cid):
-                self.delete(child, keep_archive=False)
-            place = self.box.chat(cid)["place"]
-            kept = self.box.delete(cid, keep_archive)
+            for c in chats:
+                self.run(c).team.close()
+                self.run(c).stop(wait=20)
+                if self.apps:
+                    self.apps.close(c)
+                if self.terminals:
+                    self.terminals.close(c)
+                self.browsers.close(c)
+                self.servers.shut(cid=c)
+                if c == cid:
+                    chats += self.store.children(cid)  # only now, because no more of them can start
+            kept = self.box.delete(cid, keep_archive)  # with its subagents, when nothing holds it up any more
         except BaseException:  # such as files that are open elsewhere: the chat stays
-            run.team.closed = False
-            run.team.jobs.settle()
+            self._gone([c for c in chats if not self.store.chat(c)])  # some subagents may have been deleted by then
+            for c in chats:
+                if self.store.chat(c):
+                    self.run(c).team.settle()
             raise
         self._left(place)
+        self._tidy()
         with self.bus.lock:
-            self.runs.pop(cid, None)
-            self.bus.send({"type": "gone", "chat": cid})
+            self._gone(chats)
             self.memory_changed()
             self.schedule.changed()
         return kept
@@ -308,7 +388,7 @@ class Engine:
                 raise SandboxError("That isn't a model name.")
             values["model"] = changes["model"]
         if "effort" in changes:
-            if changes["effort"] not in ("low", "medium", "high", "xhigh", "max"):
+            if changes["effort"] not in (OFF, *EFFORTS):
                 raise SandboxError("That isn't an effort level.")
             values["effort"] = changes["effort"]
         if "pinned" in changes:
@@ -320,7 +400,11 @@ class Engine:
         if "tools_off" in changes:
             values["tools_off"] = json.dumps(sorted(set(changes["tools_off"]) & set(T.NAMES)))
         if "gpu" in changes and bool(changes["gpu"]) != bool(self.box.chat(cid)["gpu"]):
-            self._set_gpu(cid, bool(changes["gpu"]))
+            self._set_container(cid, self.box.set_gpu, bool(changes["gpu"]))
+        if "bits32" in changes and bool(changes["bits32"]) != self.box.bits32(cid):
+            if self.box.chat(cid)["parent"]:
+                raise SandboxError("A subagent goes along with its chat.")
+            self._set_container(cid, self.box.set_bits32, bool(changes["bits32"]))
         if "offline" in changes and bool(changes["offline"]) != self.box.offline(cid):
             if self.box.chat(cid)["parent"]:
                 raise SandboxError("A subagent goes along with its chat.")
@@ -331,10 +415,21 @@ class Engine:
                     self.apps.close(cid)
                 for c in [cid] + self.store.children(cid):
                     self.changed(c)
+        limits = {name: changes[name] for name in ("memory_gb", "cpus", "workspace_gb") if name in changes}
+        if limits:
+            if self.box.chat(cid)["parent"]:
+                raise SandboxError("A subagent goes along with its chat.")
+            if not all(type(v) in (int, float) and (v == 0 or 0.5 <= v <= 100000) for v in limits.values()):
+                raise SandboxError("The memory and the cores must be numbers of at least 0.5.")
+            if limits.get("workspace_gb") and not 1 <= limits["workspace_gb"] <= 1024:
+                raise SandboxError("The workspace can have 1 to 1024 GB.")
+            self.store.update(cid, **limits)
+            with contextlib.suppress(SandboxError):  # then the next start does it
+                self.box.fit(cid)
         with self.bus.lock:
             if "persistent" in changes and bool(changes["persistent"]) != bool(self.box.chat(cid)["persistent"]):
                 values["persistent"] = int(bool(changes["persistent"]))
-            before = self.box.chat(cid)["place"]
+            before, had = self.box.chat(cid)["place"], self.links.link(self.box.chat(cid)["model"] or self.settings.model)
             if self.box.chat(cid)["pinned"] and "pinned" in values and not values["pinned"]:
                 values["used"] = time.time()  # the days until its files are deleted start now, else that could happen within the hour
             self.store.update(cid, **values)
@@ -344,14 +439,17 @@ class Engine:
             if "persistent" in values or "model" in values:  # one that waits for the next try has nothing to wait for any more
                 for c in {cid, *self.store.children(cid)} & self.runs.keys():
                     self.runs[c].wake.set()
+            link = "model" in values and self.links.link(values["model"])
+            if link and link is not had and link.connected():  # another model of the same connection doesn't help
+                self._connected(self.box.chat(cid))
 
-    def _set_gpu(self, cid, on):
+    def _set_container(self, cid, switch, on):
         """This makes the container anew, so nothing may be running in it."""
         if self.run(cid).state != "idle" or self.run(cid).team.active() or self.run(cid).team.jobs.active():
-            raise SandboxError("Claude, a subagent or a background command is working in this chat's container, which has to be made again for this. Wait until it's done, or press stop.")
+            raise SandboxError("The model, a subagent or a background command is working in this chat's container, which has to be made again for this. Wait until it's done, or press stop.")
         if self.terminals:
             self.terminals.close(cid)
-        self.box.set_gpu(cid, on)
+        switch(cid, on)
 
     # -- folders for chats. They only exist on the page.
 
@@ -385,10 +483,15 @@ class Engine:
             self._places()
 
     def prompt(self, cid):
-        """What Claude is told before the conversation, and the tools it has."""
+        """Everything the model is told that you didn't write: the instructions, the tools, the notes in this chat, and what is sent at certain moments."""
         run = self.run(cid)
-        request = run._request([])
-        return {"system": request["system"], "tools": [T.LABELS.get(t["name"], t["name"]) for t in request["tools"]]}
+        request, chat = run._request([]), run.chat()
+        link, yours = self.links.link(request["model"]), {i["data"].get("text") for i in self.store.items(cid) if i["kind"] == "user"}
+        said = [b["text"] for r in self.store.sent(cid, chat["segment"]) if r["role"] == "user" for b in r["content"] if b["type"] == "text" and b["text"] not in yours]
+        moments = [("For the title of a new chat", TITLE)] * (self.settings.title_model != "none") + [("When a web page is read to answer a question", T.pages.PROMPT)] * bool(self.settings.web_answers) + [
+            ("When the chat is summarized", SUMMARY), ("When its reply reached the output limit", T.CUT_OFF), ("When it stops too early in persistent mode", T.GO_ON), ("When it calls finish", T.SURE), ("When it calls finish again", T.LAST)]
+        return {"system": link.system(request) if link else request["system"], "notes": list(dict.fromkeys(said)), "moments": [{"when": w, "text": t} for w, t in moments],
+                "tools": [{"label": T.LABELS.get(t["name"], t["name"]), "name": t["name"], "text": t["description"], "inputs": [{"name": k, "text": v["description"]} for k, v in t["input_schema"]["properties"].items() if v.get("description")]} for t in request["tools"]]}
 
     # -- skills and memory
 
@@ -396,7 +499,7 @@ class Engine:
         return [dict({k: s[k] for k in ("name", "about", "auto")}, files=len(self.skills.files(s["name"]))) for s in self.skills.all()]
 
     def skills_changed(self):
-        """Every chat that has a container sees the new state at once. Claude hears about it with the next message."""
+        """Every chat that has a container sees the new state at once. The model hears about it with the next message."""
         for chat in self.store.chats():
             if not chat["parent"] and os.path.isdir(self.skills.folder(chat["id"])):
                 with contextlib.suppress(OSError):
@@ -405,7 +508,7 @@ class Engine:
             self.bus.send({"type": "skills", "chat": None, "skills": self.skills_shown()})
 
     def add_proposed(self, cid, n, replace=False):
-        """You accept a skill that Claude wrote."""
+        """You accept a skill that the model wrote."""
         run = self.run(cid)
         item = next((i for i in self.store.items(cid) if i["id"] == n and i["data"].get("proposed")), None)
         if not item:
@@ -414,9 +517,9 @@ class Engine:
             with open(self._proposal(cid, item["data"]["proposed"]["file"]), encoding="utf-8") as f:
                 files = {p: (base64.b64decode(d), runs) for p, (d, runs) in json.load(f).items()}
         except (OSError, ValueError):
-            raise SandboxError("The files of that proposal aren't there any more. Ask Claude to propose it again.")
+            raise SandboxError("The files of that proposal aren't there any more. Ask the model to propose it again.")
         if self.skills.look(files)[0] != item["data"]["proposed"]["names"]:
-            raise SandboxError("The files of that proposal aren't what you were shown. Ask Claude to propose it again.")
+            raise SandboxError("The files of that proposal aren't what you were shown. Ask the model to propose it again.")
         names = self.skills.add(files, replace)
         self.skills_changed()
         with self.bus.lock:
@@ -443,19 +546,36 @@ class Engine:
 
     # -- files you change on the page
 
+    def _shared_as(self, cid, path):
+        """The access to the shared folder a file is in. None when it's elsewhere, "" when that folder isn't shared."""
+        name = re.match(r"/shared/([^/]+)/", path)
+        return name and next((f["level"] for f in self.store.folders(cid) if f["name"] == name.group(1)), "")
+
+    def read_file(self, cid, path):
+        """A file for the page. When it's gone, you're told so in plain words."""
+        try:
+            return self.box.read_file(cid, path, most_mb=100)
+        except SandboxError as e:
+            if not str(e).endswith("No such file or directory"):
+                raise
+            raise SandboxError("Its folder isn't shared with this chat any more." if self._shared_as(cid, path) == "" else "The file was renamed, moved or deleted.")
+
     def write_file(self, cid, path, data, before):
         """Save what you changed in the panel, unless the file has changed since you opened it. before: the hash of what
-        you had. Claude hears about it with your next message."""
+        you had. The model hears about it with your next message."""
         run = self.run(cid)
         with run.writing:
-            now = self.box.read_file(run.where, path, most_mb=100)
+            now = self.read_file(run.where, path)
+            if self._shared_as(run.where, path) == "read":
+                raise SandboxError("Its folder is read-only in this chat now.")
             if hashlib.sha256(now).hexdigest() != before:
                 return None
             self.box.write_file(run.where, path, data)
             run.tell_edit(path, now, data)
-        if any(f["level"] == "review" for f in self.store.folders(run.where)):
-            self.run(run.where).count_changes(self.box.note_changes(run.where))
-        return hashlib.sha256(data).hexdigest()
+        self.count(run.where)
+        after = hashlib.sha256(data).hexdigest()
+        self.bus.send({"type": "files", "chat": cid, "path": path, "now": after})  # for other windows that show it
+        return after
 
     def add_folder(self, cid, path, level, name=None, confirmed=False, seen=None):
         f = self.box.add_folder(cid, path, level, name, confirmed=confirmed, seen=seen)
@@ -469,11 +589,12 @@ class Engine:
         finally:
             self.run(cid).count_changes()
             self.changed(cid)
+            self.bus.send({"type": "files", "chat": cid})  # without a review, what the model had changed is gone
         self.run(cid).note("[The user changed /shared/%s. It is now %s.]" % (name, ACCESS[level]))
         return result
 
     def finish_review(self, cid, name, token, ids, apply):
-        """Apply or take back what the user picked, and tell Claude."""
+        """Apply or take back what the user picked, and tell the model."""
         paths = {c["id"]: c["from"] + " renamed to " + c["path"] if c["what"] == "renamed" else c["path"] for c in self.box.reviews._load(cid, name, token)[1]["changes"]} if ids else {}
         results = self.box.review_finish(cid, name, token, ids, apply)
         done = [paths[n] for n, wrong in results.items() if wrong is None]
@@ -482,6 +603,7 @@ class Engine:
             self.run(cid).note("[The user %s in /shared/%s: %s.]" % ("approved these changes of yours, and they are in the real folder now," if apply else "rejected these changes of yours, and they are undone,", name, some))
         self.run(cid).count_changes()
         self.changed(cid)
+        self.bus.send({"type": "files", "chat": cid})
         return results
 
     def remove_folder(self, cid, name, confirmed=False):
@@ -513,14 +635,27 @@ class Engine:
         else:
             waited = b.blocked
             b.release()
-            if not waited:  # or Claude's action, which waits for this, says it
+            if not waited:  # or the model's action, which waits for this, says it
                 self.run(cid).note("[The user had control of the browser, and has given it back. It shows %s now.]" % (b.active.url[:300] or "an empty page"))
         self.changed(cid)
 
     def tidy(self):
-        """Now and then: stop idle containers and delete workspaces that weren't used for a long time."""
+        """Now and then: stop idle containers and delete workspaces that weren't used for a long time. Not when the clock was just
+        set, such as after a start with a wrong date: chats used before that would seem unused for years. In WSL, the PC's sleep
+        looks the same, because no clock counts it there. So each use moves along once at most, and the days still pass."""
+        (then, before), now, passed = self.looked, time.time(), time.clock_gettime(time.CLOCK_BOOTTIME)
+        self.looked, moved = (now, passed), now - then - (passed - before)
+        if abs(moved) > 60:
+            self.store.move_used(self.steady, now - moved, moved)
+            self.steady = now
+            if moved < 0:
+                self.schedule.set_back(now)
+            return
         for cid in self.box.stop_idle() + self.box.expire():
             self.changed(cid)
+        for run in list(self.runs.values()):
+            if run.team.members:
+                run.team.look()
 
 
 MODELS = "[Models you can choose for a subagent, with model in spawn_agent: %s. Without model, it's the first one.]"
@@ -532,14 +667,14 @@ NO_SKILLS = "[There are no skills you can start now.]"
 
 
 def task_note(task, source):
-    """What Claude is told in front of a scheduled task's message."""
+    """What the model is told in front of a scheduled task's message."""
     return "[Scheduled task %s (id %s), planned by %s for %s.%s It is %s now. This message was sent automatically, so the user may not be there.%s]" % (
         json.dumps(task["name"], ensure_ascii=False), task["id"], "the user" if task["by"] == "you" else "you", clock(task["due"]), " It's %s late." % span(task["late"]) if task["late"] else "", clock(time.time()),
         " This is a new chat, made for this run by a task of the chat %s, which has its own files and memory." % json.dumps(source["title"], ensure_ascii=False) if source else "")
 
 
 def said_changes(path, before, after):
-    """What you changed in a file, in lines that Claude can read."""
+    """What you changed in a file, in lines that the model can read."""
     from .office import text_of
     a, b = None if before is None else text_of(path, before), text_of(path, after)
     if a is None or b is None:
@@ -566,6 +701,19 @@ def named(path):
 
 ACCESS = {"read": "read-only", "write": "writable", "review": "writable for you, with review: your changes stay in a layer of your own until the user approves them, and changes inside .git always stay there"}
 
+def why_blocked(reason):
+    """reason: Anthropic's stop_details, or what the service said. Claude Code adds hints for its own window."""
+    if isinstance(reason, dict):
+        kind, text = reason.get("category") or "", reason.get("explanation") or ""
+    else:
+        text = re.sub(r"^API Error: (\d+ )?", "", reason or "")
+        kind = re.search(r"\s*Details: `?\[(\w+)\]`?", text)
+        text, kind = text.replace(kind.group(0), "") if kind else text, kind.group(1) if kind else ""
+        text = " ".join(s for s in re.split(r"(?<=[.!?])\s+", text) if not re.search(r"\besc\b|new session|(^|\s)/\w+\b(?!/)", s, re.I))
+    text = " ".join(str(text).split())
+    return (" (%s)." % str(kind).replace("_", " ") if kind else ".") + (" " + text + "." * (text[-1] not in ".!?") if text else "")
+
+
 class Run:
     """One chat's turns."""
 
@@ -575,13 +723,13 @@ class Run:
         self.parent, self.mode = chat["parent"], chat["mode"]
         self.where = self.parent if self.mode == "shared" else cid  # whose container the tools use
         self.store, self.bus, self.box, self.settings, self.links = engine.store, engine.bus, engine.box, engine.settings, engine.links
-        self.state = "idle"          # idle, thinking (Claude is working), tool, waiting (for the user), resting (until the next try), stopping
+        self.state = "idle"          # idle, thinking (the model is working), tool, waiting (for the user), resting (until the next try), stopping
         self.live, self.saved_at = {}, {}
         self.thread, self.cancel, self.hurry = None, threading.Event(), False
         self.replies = self.reminders = self.cuts = 0
         self.push = False            # "send now": waiting messages go along whatever the setting says
-        self.finished = False        # Claude called finish
-        self.nap = None              # the notice about the next try
+        self.refused = False         # the service stopped the last reply
+        self.nap, self.why = None, ""  # the notice about the next try, and what went wrong
         self.resting = None          # which rest it is in
         self.close = None            # cuts the connection of the reply being read
         self.asking = ""             # the model it comes from
@@ -591,12 +739,12 @@ class Run:
         self.changes = {}            # for "review changes": how many files wait for the user's approval
         self.count_changes()
         self.shown_gone = {}         # the same, as seen when the page last asked
-        self.since = time.time()     # when Claude last wrote something or began
+        self.since = time.time()     # when the model last wrote something or began
         self.writing = threading.Lock()  # while you save a file on the page
         self.told = threading.Event()  # set when the other side has dealt with a stop
         self.told.set()
         self.halted = bool(chat["halted"])  # you pressed stop, so results of subagents wait for your next message
-        self.closing = False         # it was stopped because Qubane ends, and goes on when it starts again
+        self.closing = False         # it was stopped because Qubane ends. When it starts again, the chat goes on or says so
         self.limited = False         # it waits for a spending limit
         self.summing = None          # the summary that didn't work at the last try
         self.tried = set()           # the messages that were already waiting then
@@ -646,7 +794,7 @@ class Run:
                 self.store.update(self.cid, pending=json.dumps(self.pending() + blocks))
 
     def note(self, text):
-        """Something Claude should know, but that needs no answer of its own."""
+        """Something the model should know, but that needs no answer of its own."""
         with self.bus.lock:
             if self.chat()["segment"] or self.store.sent(self.cid, self.chat()["segment"]) or self.state != "idle":  # a first message lists the folders anyway
                 self.add_pending([{"type": "text", "text": text}])
@@ -659,14 +807,14 @@ class Run:
                 self.engine.changed(self.cid)
 
     def tell_edit(self, path, before, after):
-        """You changed a file on the page. Several changes of one file become one note, against what Claude last had."""
+        """You changed a file on the page. Several changes of one file become one note, against what the model last had."""
         for _ in range(5):
             old = next((b for b in self.pending() if b.get("edited") == path), None)
             first = before if not old else base64.b64decode(old["was"]) if old["was"] else None
             said = "[The user edited %s. %s]" % (named(path), said_changes(path, first, after)) if first != after else None  # not with the lock held: it can take a while
             with self.bus.lock:
                 pending = self.pending()
-                if next((b for b in pending if b.get("edited") == path), None) != old:  # Claude was told just now
+                if next((b for b in pending if b.get("edited") == path), None) != old:  # The model was told just now
                     continue
                 at = pending.index(old) if old else len(pending)
                 pending[at:at + 1] = [{"type": "text", "text": said, "edited": path, "was": base64.b64encode(first).decode() if first is not None and len(first) < 5 << 20 else ""}] if said else []
@@ -677,7 +825,7 @@ class Run:
         return list(dict.fromkeys(self.links.full(m) if m else info["model"] for m in self.settings.agent_models))
 
     def _known(self, rows):
-        """The texts in which Claude hears about memory, skills and models: what stands in messages, and the answers of the tool
+        """The texts in which the model hears about memory, skills and models: what stands in messages, and the answers of the tool
         memory. Not those of other tools, because a file or a web page can say anything."""
         own = {b["id"] for r in rows if r["role"] == "assistant" for b in r["content"] if b["type"] == "tool_use" and b["name"].endswith("memory")}
         for r in rows:
@@ -688,10 +836,11 @@ class Run:
                     yield b["content"]
 
     def _modes(self, chat, rows):
-        """Notes on what Claude doesn't know yet, or no longer: how these are now, when the conversation it has says something else."""
+        """Notes on what the model doesn't know yet, or no longer: how these are now, when the conversation it has says something else."""
         out = []
         for on, yes, no in ((bool(chat["persistent"]) and not self.parent, T.PERSISTENT, T.NOT_PERSISTENT),
                             (bool(chat["gpu"]) and gpu_here() and self.mode not in ("none", "shared"), T.GPU, T.NO_GPU),
+                            (self.mode not in ("none", "shared") and self.box.bits32(self.cid), T.BITS32, T.NO_BITS32),
                             (self.box.offline(self.cid), T.OFFLINE, T.ONLINE)):
             told = [T.says(b["text"], yes, no) == yes for r in rows if r["role"] == "user" for b in r["content"] if b["type"] == "text" and T.says(b["text"], yes, no)]
             if on != (told[-1] if told else False):
@@ -732,13 +881,10 @@ class Run:
         if not text and not images and not files:
             raise SandboxError("The message is empty.")
         with self.bus.lock:
-            if self.question and self.question[0]["data"]["name"] == "ask_user" and not task:  # you'd rather say something else
+            self.engine.box.chat(self.cid)  # it says so when another window has just deleted it
+            if self.question and not task:  # you'd rather say something else. To a request, that counts as a no
                 self.question[2].update(ignored=True)
                 self.push = True  # it goes along at once, whatever the setting says
-                self.question[1].set()
-            elif self.question and not task:  # instead of an answer to a request, which counts as a no
-                self.question[2].update(ignored=True)
-                self.push = True
                 self.question[1].set()
             self.add("user", text=text, images=list(images), files=list(files), state="waiting", **({"task": task} if task else {}))
             if self.state == "idle":
@@ -779,8 +925,12 @@ class Run:
                     raise SandboxError("The message is empty.")
                 self.change(item, text=text.strip())
             self.change(item, held=held)
-            if text is None or held:
-                return
+            if not held:
+                self._let_go(text is not None)
+
+    def _let_go(self, saved=False):
+        """A message that held up others doesn't any more, so all that wait go out. In a chat that you stopped only when you saved it."""
+        if self._waiting() and (saved or not self.halted):
             if self.state == "idle":
                 self._start()
             self.wake.set()
@@ -793,13 +943,15 @@ class Run:
             self.store.delete_item(self.cid, n)
             self.live.pop(n, None)
             self.bus.send({"type": "removed", "chat": self.cid, "id": n})
+            if item["data"].get("held"):
+                self._let_go()
             return item["data"]
 
     def rewind(self, n):
         """Go back to just before one of the user's messages. Returns what was in it. Files are not part of this."""
         with self.bus.lock:
             if self.state != "idle":
-                raise SandboxError("Claude is still working. Stop it first.")
+                raise SandboxError("The model is still working. Stop it first.")
             if self.parent:
                 raise SandboxError("The messages of a subagent can't be changed.")
             items = self.store.items(self.cid)
@@ -810,23 +962,23 @@ class Run:
             children = {i["data"].get("child") or i["data"]["job"] for i in items if i["id"] >= n and (i["data"].get("child") or i["data"].get("job"))}
             rows, pending = self.store.sent(self.cid, segment), self.pending()
             sent = row < len(rows)  # or it already moved back, because a later message that went along with it was taken back
-            before = (rows[row]["content"] if sent else pending)[:block]
-            stale = [n for n, b in enumerate(before) if str(b.get("text", "")).startswith(("[Shared folders:", BACK)) or T.says(str(b.get("text", "")), *T.NOTES)]  # said again below, or with the next message
+            before, since = (rows[row]["content"] if sent else pending)[:block], pending if sent else pending[block:]
+            old = lambda b: str(b.get("text", "")).startswith(("[Shared folders:", BACK)) or T.says(str(b.get("text", "")), *T.NOTES)  # said again below, or with the next message
+            stale = [n for n, b in enumerate(before) if old(b)]
             kept = [dict(b, back=True) for n, b in enumerate(before) if n not in stale]  # part of what is kept now, so it goes when you go back further
             for i in items:  # messages that went along in the same row and stay
                 at = i["data"].get("at")
                 if i["id"] < n and at and at[:2] == [segment, row]:
                     at[2] -= sum(s < at[2] for s in stale)
                     self.change(i)
-            if sent:
-                kept += [b for b in pending if b["type"] != "tool_result" and not b.get("back") and (b["agent"] not in children if b.get("agent") else not b.get("wake"))]
+            kept += [b for b in since if b["type"] != "tool_result" and not b.get("back") and not old(b) and (b["agent"] not in children if b.get("agent") else not b.get("wake"))]
             # What subagents from before this point have reported since then would be lost.
             have = [t for s in range(segment + 1) for r in (rows[:row] if s == segment else self.store.sent(self.cid, s)) for b in r["content"] for t in (b.get("text"), b.get("content")) if isinstance(t, str)] + [b["text"] for b in kept if b["type"] == "text"]
             kept += [{"type": "text", "text": t, "back": True} for i in items if i["id"] < n for t in i["data"].get("said", ()) if not any(t in h for h in have)]
-            if row:  # what Claude was told about folders after this point is gone
+            if row:  # what the model was told about folders after this point is gone
                 kept.append({"type": "text", "text": self._folders_now()})
             gone, note = [i for i in items if i["id"] >= n], ""
-            if any(FILES_STAY in str(before[n].get("text", "")) for n in stale) or any(i["kind"] == "tool" and i["data"].get("name") in CHANGING for i in gone) \
+            if any(FILES_STAY in str(b.get("text", "")) for b in [before[n] for n in stale] + since) or any(i["kind"] == "tool" and i["data"].get("name") in CHANGING for i in gone) \
                     or any(FILES_STAY in b.get("text", "") for s in range(segment, self.chat()["segment"] + 1) for r in self.store.sent(self.cid, s)[row if s == segment else 0:] if r["role"] == "user" for b in r["content"]):
                 note = " What you did after it is no longer in it, but " + FILES_STAY
             # The time makes it a new request, or sending the same words again would only bring the old reply back.
@@ -859,11 +1011,13 @@ class Run:
         for item in self.store.items(self.cid):
             if item["kind"] == "error" and item["data"].get("retry"):
                 self.change(item, retry=False)
+            if item["data"].get("edit"):
+                self.change(item, edit=None)
 
     def retry(self):
         with self.bus.lock:
             if self.state != "idle":
-                raise SandboxError("Claude is already working.")
+                raise SandboxError("The model is already working.")
             self._past_errors()
             segment = self.chat()["segment"]
             rows = self.store.sent(self.cid, segment)
@@ -875,7 +1029,7 @@ class Run:
     def summarize(self):
         with self.bus.lock:
             if self.state != "idle":
-                raise SandboxError("Wait until Claude is done, or stop it first.")
+                raise SandboxError("Wait until the model is done, or stop it first.")
             if not self.store.sent(self.cid, self.chat()["segment"]):
                 raise SandboxError("There is nothing to summarize yet.")
             self._start(only_summary=True)
@@ -907,7 +1061,7 @@ class Run:
         with self.bus.lock:
             busy, thread = self.state != "idle", self.thread
             if closing:
-                self.closing = self.engine.goes_on(self.chat()) if busy else self.closing  # it's asked twice, and the second time it may have stopped already
+                self.closing = not self.halted if busy else self.closing  # it's asked twice, and the second time it may have stopped already
             else:
                 self._halt(True)
             if busy:
@@ -916,7 +1070,7 @@ class Run:
         if busy and wait and thread:
             thread.join(wait)
             if thread.is_alive():
-                raise SandboxError("Claude could not be stopped yet. Try again in a moment.")
+                raise SandboxError("The model could not be stopped yet. Try again in a moment.")
 
     def _stop(self):
         """Call this with the lock held, after seeing that the chat is busy: a turn that just ended must not be stopped."""
@@ -958,7 +1112,7 @@ class Run:
             self.question[1].set()
 
     def permit(self, n, how, message=""):
-        """The user's answer to whether Claude may use a tool of an MCP server: once, chat or no."""
+        """The user's answer to whether the model may use a tool of an MCP server: once, chat or no."""
         with self.bus.lock:
             if not self.question or self.question[0]["id"] != n or not self.question[0]["data"].get("permit"):
                 raise SandboxError("This request isn't open any more.")
@@ -997,6 +1151,8 @@ class Run:
             if same and level in order and order.index(level) <= order.index(same["level"]):
                 level = same["level"]  # it has that already, so nothing is taken away
             again = asked.get("raise") or same and same["name"]
+            if asked.get("raise") and not any(f["name"] == again and f["path"] == asked["shared"] for f in self.store.folders(self.cid)):
+                raise SandboxError("/shared/%s isn't that folder any more. Say no here, or share the folder yourself." % again)
             if not path:
                 raise SandboxError("Choose a folder first.")
             if again:
@@ -1017,11 +1173,11 @@ class Run:
     def _start(self, again=False, only_summary=False):
         self.cancel, self.hurry, self.push = threading.Event(), False, True  # a new turn takes along whatever is waiting
         self.closing, self.summing, self.tried = False, None, set()
-        self._halt(False)
-        if not only_summary:
+        if not only_summary:  # after a stop, a summary doesn't change that you want it to wait
+            self._halt(False)
             self._past_errors()
-        now = time.time()
-        self.store.update(self.cid, working=2 if only_summary else 1, used=now, **{} if only_summary else {"talked": now})  # 2: there is nothing to go on with after a restart
+        now, model = time.time(), self.chat()["model"] or self.links.full(self.settings.model)  # it keeps the one that it begins with
+        self.store.update(self.cid, model=model, working=2 if only_summary else 1, used=now, **{} if only_summary else {"talked": now})  # 2: there is nothing to go on with after a restart
         self.set_state("thinking")
         self.thread = threading.Thread(target=self._work, args=(again, only_summary), daemon=True)
         self.thread.start()
@@ -1037,13 +1193,18 @@ class Run:
             fine = True
         except Stopped:
             stopped = True
+            if not self.closing:
+                self._no_nap("Then it was stopped.")
         except Exception as e:
             if not isinstance(e, (ModelError, SandboxError)):
                 log.exception("chat %s", self.cid)
             text = self.links.explain(e) if isinstance(e, ModelError) else str(e) if isinstance(e, SandboxError) else "Something went wrong inside Qubane: %s: %s" % (type(e).__name__, e)
             try:
-                if self.store.chat(self.cid):
-                    self.add("error", text=text, retry=not only_summary and not self.parent)
+                if chat := self.store.chat(self.cid):
+                    retry, out = not only_summary and not self.parent, isinstance(e, ModelError) and e.kind in ("authentication_error", "not_connected")
+                    if out and retry and chat["persistent"]:
+                        text += " The model goes on by itself after that."
+                    self.add("error", text=text, retry=retry, **({"signed_out": True} if out else {}))
                     task = self.task or next((i["data"]["task"]["id"] for i in self._waiting() if i["data"].get("task")), None)
                     if task:
                         self.engine.schedule.failed(task, text)
@@ -1054,7 +1215,7 @@ class Run:
                 self.live, self.saved_at, self.close, self.question, self.state, self.task = {}, {}, None, None, "idle", None  # whatever happens below, the chat can go on
                 try:
                     if self.store.chat(self.cid):
-                        left = self._waiting() or not (only_summary or self.finished)  # else there is nothing to go on with
+                        left = self._waiting() or not only_summary  # else there is nothing to go on with
                         now = time.time()
                         self.store.update(self.cid, working=int(stopped and self.closing and bool(left)), used=now, **{} if only_summary or self.closing else {"talked": now})
                 except Exception:
@@ -1074,16 +1235,14 @@ class Run:
             self.engine.desktop.tell(self.cid, what)
 
     def _turn(self, again):
-        """Until Claude is done. In persistent mode, an error that can go away by itself doesn't end it."""
+        """Until the model is done. In persistent mode, an error that can go away by itself doesn't end it."""
         rested = self.reminders = self.cuts = 0
-        self.nap, self.finished = None, False
+        self.nap = None
         while True:
             before = self.replies
             try:
                 return self._steps(again)
             except (ModelError, SandboxError) as e:  # the second when Docker isn't there, such as while the PC starts
-                if self.finished:  # Claude is done. Only Claude Code doesn't know, and it finds out with the next message
-                    return
                 if self.replies != before:
                     rested, self.nap = 0, None
                 if not self._patient() or isinstance(e, ModelError) and e.kind not in PASSING:
@@ -1092,6 +1251,7 @@ class Run:
                 if self.cancel.is_set():
                     self._after_stop([])
                 elif not self._patient():  # turned off meanwhile
+                    self._no_nap("Persistent mode was turned off, so it wasn't tried again.")
                     raise
                 rested, again = rested + 1, True
 
@@ -1107,7 +1267,13 @@ class Run:
         next_try = e.until if limited else time.time() + seconds
 
         def tell(until=None):
-            said = "%s Claude goes on by itself when it starts again, or when you change it." % text if limited else "%s%s Trying again %s." % (text, " The plan starts again %s." % when(until) if until else "", when(next_try + 30))
+            said = "%s The model goes on by itself when it starts again, or when you change it." % text if limited else "%s%s Trying again %s." % (text, " The plan starts again %s." % when(until) if until else "", when(next_try + 30))
+            self.why = text
+            if self.nap and any(i["id"] > self.nap["id"] and i["data"].get("state") != "waiting" for i in self.store.items(self.cid)):  # it stands below what came since
+                self.store.delete_item(self.cid, self.nap["id"])
+                self.live.pop(self.nap["id"], None)
+                self.bus.send({"type": "removed", "chat": self.cid, "id": self.nap["id"]})
+                self.nap = None
             if self.nap:
                 self.change(self.nap, text=said)
             else:
@@ -1129,20 +1295,27 @@ class Run:
             next_try = min(next_try, until + 1) if until else next_try
             tell(until)
             self.set_state("resting")
-        while (left := next_try - time.time()) > 0 and not self.wake.wait(min(left, 60)):
-            pass  # not longer at once: the PC may sleep, and its clock can be set
+        end = time.monotonic() + next_try - time.time()  # whichever comes first: the PC may sleep, and its clock can be set back
+        while (left := min(next_try - time.time(), end - time.monotonic())) > 0 and not self.wake.wait(min(left, 60)):
+            pass
         with self.bus.lock:
             self.resting, self.limited = None, False
 
+    def _no_nap(self, how):
+        """The notice about the next try says how it ended instead."""
+        if self.nap:
+            self.change(self.nap, text="%s %s" % (self.why, how))
+            self.nap = None
+
     def _go_on(self):
-        """Claude ended its turn. Returns True when it should go on by itself anyway."""
-        if self._something() or not self.chat()["persistent"] or self.team.active():  # it goes on when their results come
+        """The model ended its turn. Returns True when it should go on by itself anyway."""
+        if self._something() or not self.chat()["persistent"]:
             return False
         if self.reminders >= REMINDERS:
-            self.add("notice", text="Claude answered %d reminders in a row without doing anything, so Qubane stopped sending them. Persistent mode is still on." % REMINDERS)
+            self.add("notice", text="The model answered %d reminders in a row without doing anything, so Qubane stopped sending them. Persistent mode is still on." % REMINDERS)
             return False
         self.reminders += 1
-        self.add("notice", text="Persistent mode: Claude stopped without finishing, so it was told to go on.")
+        self.add("notice", text="Persistent mode: the model stopped without finishing, so it was told to go on.")
         self.add_pending([{"type": "text", "text": T.GO_ON, "wake": True}])
         return True
 
@@ -1150,10 +1323,7 @@ class Run:
         summarized = False
         while True:
             chat = self.chat()
-            if self.finished and not self._waiting() and self.links.direct(chat["model"]):  # only Claude Code has to be told
-                self.finished = False
-                return
-            if (again or self._something()) and not (self.finished and not self._waiting()) and chat["tokens"] >= self.links.room(chat["model"]) * self.settings.summarize_at_percent / 100:
+            if (again or self._something()) and (self._waiting() or [b.get("content") for b in self.pending()] not in ([T.SURE], [T.LAST])) and chat["tokens"] >= self.links.room(chat["model"]) * self.settings.summarize_at_percent / 100:
                 self._summarize(unanswered=again)
             if not self._deliver():
                 rows = self.store.sent(self.cid, self.chat()["segment"])
@@ -1175,20 +1345,18 @@ class Run:
                 self.add_pending([{"type": "text", "text": T.CUT_OFF, "wake": "middle"}])
                 self.cuts += 1
                 if self.cuts > CUTS:
-                    raise ModelError("output_limit", "Claude reached the output limit many times in a row. What it wrote is kept. \"Try again\" lets it go on.")
-                self.add("notice", text="The reply reached the output limit, so Claude is going on where it stopped.")
+                    raise ModelError("output_limit", "The model reached the output limit many times in a row. What it wrote is kept. \"Try again\" lets it go on.")
+                self.add("notice", text="The reply reached the output limit, so the model is going on where it stopped.")
                 continue
             summarized = False
             if self.cancel.is_set():
                 self._after_stop(calls)
                 continue
             if not calls:
-                if self.finished or not self._go_on():
-                    self.finished = False
+                if self._answers(T.LAST) or self.refused or not self._go_on():  # a reminder would only be refused as well
                     if not self._something():
                         return
                 continue
-            self.finished = False
             if any(call["name"] != "finish" for call in calls):
                 self.reminders = self.cuts = 0
             for call in calls:
@@ -1207,6 +1375,9 @@ class Run:
             if item["data"].get("state") in ("running", "writing", "waiting") and item["kind"] != "user":
                 self.change(item, state="stopped")
         with self.bus.lock:
+            if self.hurry and not self._waiting():  # you took the message back, or are changing it
+                self.hurry = False
+                self._halt(True)
             if not self.hurry:
                 raise Stopped
             self.cancel, self.hurry, self.push = threading.Event(), False, True
@@ -1216,24 +1387,26 @@ class Run:
         """Is there anything to send: a message, a tool's result, or a reason to go on?"""
         return bool(self._waiting()) or any(b["type"] == "tool_result" or b.get("wake") for b in self.pending())
 
+    def _answers(self, text):
+        """Was this answer of finish all that the model had before what it just said?"""
+        row = next((r for r in reversed(self.store.sent(self.cid, self.chat()["segment"])) if r["role"] == "user"), {"content": []})
+        return [b.get("content") for b in row["content"]] == [text]
+
     def _deliver(self):
         """Put everything that is waiting into one message. Returns False when there is nothing to say."""
         with self.bus.lock:
             chat = self.chat()
-            rows = self.store.sent(self.cid, chat["segment"])
+            rows = without_blocked(self.store.sent(self.cid, chat["segment"]))
             waiting = self._waiting()
             pending = json.loads(chat["pending"])
-            busy = any(b["type"] == "tool_result" or b.get("wake") == "middle" for b in pending) and not self.finished and not self.push
+            busy = any(b["type"] == "tool_result" or b.get("wake") == "middle" for b in pending) and not self.push
             if busy and self.settings.messages == "turn" and not self.parent:
                 waiting = []
             self.push = False
             if not self._something():
                 return False
-            pending = [{k: v for k, v in b.items() if k not in ("wake", "back", "edited", "was", "agent")} for b in pending]  # Qubane's own marks
+            pending = [{k: v for k, v in b.items() if k not in ("wake", "back", "edited", "was", "agent", "end_turn")} for b in pending]  # Qubane's own marks. 1.0.0 had the last one
             blocks = [b for b in pending if b["type"] == "tool_result"] + [b for b in pending if b["type"] != "tool_result"]
-            if waiting:  # you said something meanwhile, so the turn isn't over after all
-                self.finished = False
-                blocks = [{k: v for k, v in b.items() if k != "end_turn"} for b in blocks]
             if not rows:
                 blocks.append({"type": "text", "text": self._folders_now()})
             blocks += self._modes(chat, rows)
@@ -1296,8 +1469,10 @@ class Run:
                 return
             self.store.update(self.cid, titled=1, title=title or chat["title"])
             self.engine.changed(self.cid)
+        if self.settings.title_model == "none":
+            return
         with contextlib.suppress(ModelError, SandboxError):
-            model = self.links.small(self.chat()["model"])
+            model = self.links.full(self.settings.title_model or self.chat()["model"])
             said, used = self.links.ask(model, TITLE, text[:4000])
             self._spent(model, used)
             better = " ".join(said.split()).strip("\"'.")
@@ -1310,8 +1485,8 @@ class Run:
     def _request(self, messages):
         chat, s = self.engine.chat_info(self.chat()), self.settings
         summed = T.is_summed(chat["model"])
-        system = (T.AGENT % T.PLACES[self.mode] if self.parent else T.PROMPT + (T.SUMMED if summed else "")) + ("\n\nThe user's own instructions:\n" + s.instructions.strip() if s.instructions.strip() else "")
-        return {"model": chat["model"], "max_tokens": 64000, "system": system, "messages": messages, "tools": T.definitions(self._off(chat), not self.parent, summed),
+        system = (T.AGENT % T.PLACES[self.mode] if self.parent else T.PROMPT + (T.SUMMED if summed else "")) + ("\n\nThe user's own instructions:\n" + s.instructions.strip() if s.instructions.strip() and self.mode != "picked" else "")
+        return {"model": chat["model"], "max_tokens": 64000, "system": system, "messages": messages, "tools": T.definitions(self._off(chat), not self.parent),
                 "thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": chat["effort"]}}
 
     def _off(self, chat):
@@ -1321,8 +1496,8 @@ class Run:
         """Get one reply. Returns the calls to run. Raises ModelError, and then nothing of the reply counts."""
         self.set_state("thinking")
         segment = self.chat()["segment"]
-        body = self._request(self.store.sent(self.cid, segment))
-        blocks, items, stop, tokens, cut, direct = {}, {}, None, 0, False, self.links.direct(body["model"])
+        body = self._request(without_blocked(self.store.sent(self.cid, segment)))
+        blocks, items, stop, reason, tokens, cut, direct = {}, {}, None, "", 0, False, self.links.direct(body["model"])
         mark = self.links.mark(body["model"]) if direct else ""
         self.asking = body["model"]
         try:
@@ -1333,21 +1508,20 @@ class Run:
                 elif kind == "content_block_start":
                     block = dict(ev["content_block"], json="", done=False)
                     blocks[n] = block
-                    if block["type"] == "tool_use" and block["name"] != "finish":  # that comes after the message in it
+                    if block["type"] == "tool_use":
                         items[n] = self.add("tool", name=block["name"], label=T.LABELS.get(block["name"], block["name"]), state="writing")
                 elif kind == "content_block_delta" and n in blocks:
                     self._delta(blocks[n], items, n, ev["delta"], body)
                 elif kind == "content_block_stop" and n in blocks:
                     blocks[n].update(done=True, kept=ev.get("kept"), phase=ev.get("phase"))
-                    if blocks[n]["type"] == "tool_use" and blocks[n]["name"] == "finish":
-                        self._say(blocks[n], items, n, done=True)
-                        items[n] = self.add("tool", name="finish", label=T.LABELS["finish"], state="writing", **({"message": items[n]["id"]} if n in items else {}))
                     if n in items:
+                        if is_message(blocks[n].get("signature")):
+                            items[n]["kind"], blocks[n]["update"] = "text", True
                         self._block_done(blocks[n], items[n])
                 elif kind == "spent":  # by a try that broke off before it said anything
                     self._spent(body["model"], ev["usage"])
                 elif kind == "message_delta":
-                    stop = ev["delta"].get("stop_reason")
+                    stop, reason = ev["delta"].get("stop_reason"), ev["delta"].get("stop_details")
                     u = ev.get("usage") or {}
                     self._spent(body["model"], u)
                     tokens = sum(v for k, v in u.items() if k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens") and isinstance(v, int))
@@ -1355,28 +1529,32 @@ class Run:
             if getattr(e, "used", None):
                 self._spent(body["model"], e.used)
             cut = "output token maximum" in str(e)  # Claude Code went on by itself a few times, and gave up. It remembers it all
-            if not self.cancel.is_set() and not cut:
+            if e.kind == "refusal":
+                stop, reason = "refusal", str(e)
+            elif not self.cancel.is_set() and not cut:
                 for item in items.values():
                     self.change(item, state="failed" if item["kind"] == "tool" else "cut")
                 raise
         finally:
             self.close = None
         stopped = self.cancel.is_set()
-        if direct and stop in ("max_tokens", "model_context_window_exceeded") and not any(b["type"] == "tool_use" and b["done"] and isinstance(b.get("input"), dict) for b in blocks.values()):
+        if stop in ("max_tokens", "model_context_window_exceeded") and not any(b["type"] == "tool_use" and b["done"] and isinstance(b.get("input"), dict) for b in blocks.values()):
             cut = True
-        elif direct and stop in ("max_tokens", "model_context_window_exceeded"):  # what is complete can run
+        elif stop in ("max_tokens", "model_context_window_exceeded"):  # what is complete can run
             stop = "tool_use"
         content, calls = [], []
         for n in sorted(blocks):
             b = blocks[n]
             if b.get("kept") and b["done"]:
                 content.append({"type": "kept", "by": mark, "block": b["kept"]})
+            if b.get("update"):
+                content.append({"type": "text", "text": b["thinking"], "update": True})
             if b["type"] == "text" and b.get("text", "").strip():
                 content.append(dict({"type": "text", "text": b["text"]}, **({"phase": b["phase"]} if b.get("phase") else {})))
             elif b["type"] == "tool_use" and b["done"] and (isinstance(b.get("input"), dict) or stop == "tool_use"):
-                b["input"] = b["input"] if isinstance(b["input"], dict) else {}  # cut off or unreadable: Claude gets told what is missing
+                b["input"] = b["input"] if isinstance(b["input"], dict) else {}  # cut off or unreadable: the model gets told what is missing
                 call = {"type": "tool_use", "id": b["id"], "name": b["name"], "input": b["input"]}
-                if stop != "tool_use" and not stopped:  # its input was wrong, Claude was told, and has already gone on
+                if stop != "tool_use" and not stopped:  # its input was wrong, the model was told, and has already gone on
                     self.change(items[n], state="failed", text=T.check(b["name"], b["input"]) or "The input was wrong.")
                 else:
                     calls.append((call, items[n]))
@@ -1389,6 +1567,9 @@ class Run:
             self.change(items[max(items)], state="stopped")
         extra = {"tokens": tokens} if tokens else {}
         self.store.update(self.cid, wrote=body["model"])
+        self.refused = stop == "refusal" and not stopped
+        if self.refused:
+            content = self._block(segment, body["model"], reason)
         self.store.add_sent(self.cid, segment, [("assistant", content or [{"type": "text", "text": NO_REPLY}])], **extra)
         if tokens:
             self.store.spend(self.cid, tokens, 0)
@@ -1396,14 +1577,33 @@ class Run:
             if self.parent:
                 self.engine.changed(self.parent)  # its cost counts there as well
         self.replies += 1
+        if not stopped:
+            self.nap = None  # it worked
         if cut and not stopped:
             raise CutOff
-        if stop == "refusal" and not stopped:
-            self.add("notice", text="Claude stopped here, because the service behind it doesn't let it answer this.")
-        elif not cut and not any(b["type"] != "kept" for b in content) and not stopped and not self.finished:
-            self.add("notice", text="Claude ended its turn without writing anything. Send a message to go on.")
+        if not self.refused and not cut and not any(b["type"] != "kept" for b in content) and not stopped and not self._answers(T.LAST):
+            self.add("notice", text="The model ended its turn without writing anything. Send a message to go on.")
         self.calls, self.alone = {call["id"]: item for call, item in calls}, len(calls) == 1
         return [call for call, _ in calls]
+
+    def _block(self, segment, model, reason):
+        """A service blocked what was sent last. Says so on the page, and returns the row that keeps it out of the next requests."""
+        rows = self.store.sent(self.cid, segment)
+        last, results = rows[-1]["content"], {n for n, b in enumerate(rows[-1]["content"]) if b["type"] == "tool_result"}
+        yours = [i for i in self.store.items(self.cid) if i["kind"] == "user" and (i["data"].get("at") or ())[:2] == [segment, len(rows) - 1]]
+        if yours:
+            out = {n for n, b in enumerate(last) if n >= yours[0]["data"]["at"][2] or b["type"] == "image"}
+        else:
+            texts = [b.get("text", "") for b in last]
+            came = next((n for n, t in enumerate(texts) if t.startswith(CAME_LAST)), len(last))
+            until = next((n for n, t in enumerate(texts) if n > came and t.startswith("[Shared folders:")), len(last))
+            out = {n for n, t in enumerate(texts) if came < n < until or t.startswith(REPORTS)}
+        text = "%s blocked %s%s The model won't see %s again." % (self.links.link(model).name, "this message" if yours else "what the model had just read" if results or out else "The model's reply", why_blocked(reason), "it" if yours or results or out else "that reply")
+        self.add("notice", text=text, **({"edit": yours[-1]["id"]} if yours and not self.parent else {}))
+        return [{"type": "blocked", "out": sorted(out | results)}, {"type": "text", "text": NO_REPLY}]
+
+    def _no_summary(self, model, reason):
+        return "%s blocked the summary%s The chat is unchanged." % (self.links.link(model).name, why_blocked(reason))
 
     def _spent(self, model, usage):
         self.store.spend(self.cid, 0, self.links.cost(model, usage))
@@ -1417,14 +1617,14 @@ class Run:
         kind = delta["type"]
         if kind == "input_json_delta":
             block["json"] += delta.get("partial_json", "")
-            if block["name"] == "finish":
-                self._say(block, items, n)
             return
-        field = {"text_delta": "text", "thinking_delta": "thinking"}.get(kind)
+        field = {"text_delta": "text", "thinking_delta": "thinking", "signature_delta": "signature"}.get(kind)
         text = delta.get(field, "") if field else ""
         if not text:
             return
         block[field] = block.get(field, "") + text
+        if field == "signature":
+            return
         if n not in items:  # only now, so an empty block doesn't show
             if not text.strip() and field == "text":
                 return
@@ -1434,30 +1634,13 @@ class Run:
         else:
             self.append(items[n], text)
 
-    def _say(self, block, items, n, done=False):
-        """Claude's last message in persistent mode stands in its call of finish, because the API only gives a summary of
-        longer text before a call. It's shown like any other message, while it's being written."""
-        m = MESSAGE.search(block["json"])
-        try:
-            text = json.loads('"%s"' % m[1], strict=False) if m else ""
-            text = re.sub("[\ud800-\udbff]$", "", text)  # the first half of an emoji
-        except ValueError:
-            return
-        if n not in items:
-            if not text.strip():
-                return
-            items[n] = self.add("text", text="", state="writing", started=time.time())
-        self.append(items[n], text[len(items[n]["data"]["text"]):])
-        if done:
-            self.change(items[n], state="done", seconds=round(time.time() - items[n]["data"]["started"], 1))
-
     def _block_done(self, block, item):
         if block["type"] == "tool_use":
             try:
                 block["input"] = json.loads(block["json"] or "{}")
             except ValueError:
                 block["input"] = None
-            self.change(item, input=block["input"] if isinstance(block["input"], dict) and block["name"] != "finish" else {})
+            self.change(item, input=block["input"] if isinstance(block["input"], dict) else {})
         else:
             self.change(item, state="done", seconds=round(time.time() - item["data"]["started"], 1))
         self.since = time.time()
@@ -1484,13 +1667,13 @@ class Run:
                 raise T.Failed(wrong)
             if name == "finish":
                 if not self.alone:
-                    if item["data"].get("message"):  # it comes again with the next call
-                        with self.bus.lock:
-                            self.store.delete_item(self.cid, item["data"]["message"])
-                            self.live.pop(item["data"]["message"], None)
-                            self.bus.send({"type": "removed", "chat": self.cid, "id": item["data"]["message"]})
                     raise T.Failed("Not finished: you called other tools in the same reply. Look at their results first, then call finish alone.")
-                content = "Your turn has ended."
+                if not self.chat()["persistent"]:
+                    raise T.Failed(T.NOT_ON)
+                if given.get("reason") == "waiting" and not (self.store.has_tasks(self.cid) or self.team.jobs.active() or self.team.active()):
+                    raise T.Failed(T.NO_WAIT)
+                sure = bool(given.get("reason")) and self._answers(T.SURE)  # not when it did something in between
+                content, extra = (T.LAST, {"reason": given["reason"]}) if sure else (T.SURE, {})
             elif name == "request_folder":
                 content, extra = self._request_folder(item, given)
             elif name == "show":
@@ -1528,16 +1711,15 @@ class Run:
                     except (T.Failed, SandboxError) as e:
                         raise T.Failed(before + str(e))
                     finally:
-                        if any(f["level"] == "review" for f in self.store.folders(self.where)):
-                            self.engine.run(self.where).count_changes(self.box.note_changes(self.where))
+                        self.engine.count(self.where)
                 if before:
                     content = before + content if isinstance(content, str) else [{"type": "text", "text": before}] + content
         except (T.Failed, SandboxError) as e:
             content, failed = str(e), True
-        except Exception as e:  # Claude and the user both get to know, and the chat can go on
+        except Exception as e:  # The model and the user both get to know, and the chat can go on
             log.exception("tool %s in chat %s", name, self.cid)
             content, failed = "Something went wrong inside Qubane: %s: %s" % (type(e).__name__, e), True
-        if extra.get("spent"):  # by the small model that read a web page
+        if extra.get("spent"):  # on reading a web page
             self._spent(*extra["spent"])
         extra = {k: v for k, v in extra.items() if k != "spent"}
         stopped = self.cancel.is_set()
@@ -1546,9 +1728,7 @@ class Run:
             if self.closing:
                 note, content = "[Stopped, because Qubane was closed. It runs again now.]", content.replace("the user pressed stop", "Qubane was closed") if isinstance(content, str) else content
             content = content + "\n" + note if isinstance(content, str) else content + [{"type": "text", "text": note}]
-        self.add_pending([dict({"type": "tool_result", "tool_use_id": call["id"], "content": content}, **({"is_error": True} if failed or stopped else {}),
-                               **({"end_turn": True} if name == "finish" and not failed and not stopped else {}))])  # Claude Code ends the turn with it
-        self.finished = name == "finish" and not failed and not stopped
+        self.add_pending([dict({"type": "tool_result", "tool_use_id": call["id"], "content": content}, **({"is_error": True} if failed or stopped else {}))])
         if failed:
             extra = dict(extra, text=content)
         self.change(item, state="stopped" if stopped else "failed" if failed else "done", seconds=round(time.time() - started, 1), **extra)
@@ -1563,7 +1743,7 @@ class Run:
             images.need(which, self.cancel, told)
 
     def _news(self, r):
-        """What Claude and the user should know about the start of the container."""
+        """What the model and the user should know about the start of the container."""
         now, before = r.get("not_shared", {}), self.not_shared
         if now != before or self.shown_gone:
             with self.bus.lock:
@@ -1575,16 +1755,15 @@ class Run:
         said = ["[%s]" % text for text in news]
         for text in news:
             self.add("notice", text=text)
-        if r["files_lost"] and self.parent and self.where == self.cid:  # its container goes whenever it's done, and it was told
+        if r["files_lost"]:
             self.box.told_files_lost(self.where)
-        elif r["files_lost"]:
-            self.box.told_files_lost(self.where)
+        if r["files_lost"] and not (self.parent and self.where == self.cid):  # else its container goes whenever it's done, and it was told
             self.add("notice", text="The files in this chat's workspace were deleted, because it wasn't used for %g days. The archive is still there." % self.settings.expire_days)
             said.append("[The workspace was deleted because this chat wasn't used for a long time. /workspace is empty now. /archive is still there.]")
         if r.get("packages_lost"):
             self.box.told_packages_lost(self.where)
             names = ", ".join(r["packages_lost"])
-            self.add("notice", text="This chat's container was deleted, and the system packages in it are gone: %s. Claude was told, and can install them again." % names)
+            self.add("notice", text="This chat's container was deleted, and the system packages in it are gone: %s. The model was told, and can install them again." % names)
             said.append("[Your container was deleted and made again. The system packages you installed are gone: %s. Install them again when you need them.]" % names)
         return "\n".join(said) + "\n" if said else ""
 
@@ -1622,7 +1801,7 @@ class Run:
         level, path = given.get("access", "read"), (given.get("path") or "").strip()
         have = {f["name"]: f for f in self.store.folders(self.cid)}
         known = re.fullmatch(r"/shared/([^/]+)/?", path)
-        if not path:  # you know where it is, and Claude doesn't
+        if not path:  # you know where it is, and the model doesn't
             asked = {"pick": " ".join((given.get("question") or "").split())[:200], "real": "", "warnings": []}
         elif known:
             f = have.get(known.group(1))
@@ -1630,7 +1809,7 @@ class Run:
                 raise T.Failed("There is no %s. Give the path of the folder on the user's PC." % path)
             if f["level"] in ("write", "review") or level == "read":
                 return "You already have %s, %s." % (path, ACCESS[f["level"]]), {}
-            asked = {"raise": f["name"], "real": f["path"], "warnings": self.box.look_at_folder(f["path"], level)["warnings"]}
+            asked = {"raise": f["name"], "shared": f["path"], "real": f["path"], "warnings": self.box.look_at_folder(f["path"], level)["warnings"]}
         else:
             look = self.box.look_at_folder(path, level)
             if look["risk"]:
@@ -1638,7 +1817,7 @@ class Run:
             same = next((f for f in have.values() if f["path"] == look["path"] or f["kind"] == look["kind"] == "windows" and f["path"].lower() == look["path"].lower()), None)
             if same and (same["level"] in ("write", "review") or level == "read"):
                 return "This is already shared as /shared/%s, %s." % (same["name"], ACCESS[same["level"]]), {}
-            asked = {"raise": same["name"]} if same else {}
+            asked = {"raise": same["name"], "shared": same["path"]} if same else {}
             asked.update(real=look["path"], warnings=look["warnings"])
         answer = self._wait_for_user(item, access=level, reason=given["reason"], **asked)
         said = " The user says: " + answer["message"] if answer.get("message") else ""
@@ -1655,7 +1834,7 @@ class Run:
 
     def _memory(self, given):
         with self.bus.lock:
-            known = self.engine.buckets.told(self._known(self.store.sent(self.cid, self.chat()["segment"]) + [{"role": "user", "content": self.pending()}]))
+            known = self.engine.buckets.told(self._known(without_blocked(self.store.sent(self.cid, self.chat()["segment"])) + [{"role": "user", "content": self.pending()}]))
         name = next((n for n in known if n.casefold() == " ".join(given["bucket"].split()).casefold()), "")
         content, extra = self.engine.buckets.change(self.cid, given["bucket"], given["new"], given.get("old", ""), known.get(name))
         self.engine.memory_changed()
@@ -1726,8 +1905,8 @@ class Run:
             try:
                 text, pictures, failed = T.unless_stopped(self.cancel, lambda: servers.call(s["id"], found, given.get("arguments", {}), self.where if s["kind"] == "local" else ""))
             finally:
-                if s["kind"] == "local" and any(f["level"] == "review" for f in self.store.folders(self.where)):
-                    self.engine.run(self.where).count_changes(self.box.note_changes(self.where))
+                if s["kind"] == "local":
+                    self.engine.count(self.where)
         text = cut(text)
         good = []
         for p in pictures:  # one that isn't what it says would make every later message fail
@@ -1742,7 +1921,7 @@ class Run:
         if failed:
             raise T.Failed(before + (text or "It didn't work, and %s didn't say why." % s["name"]))
         if good:
-            shown["image"] = "data:%s;base64,%s" % (good[0]["source"]["media_type"], good[0]["source"]["data"])
+            shown["image"], *shown["pictures"] = ["data:%s;base64,%s" % (p["source"]["media_type"], p["source"]["data"]) for p in good]
         return ([{"type": "text", "text": before + (text or "(a picture)")}] + good if good else before + (text or "(it gave nothing back)")), shown
 
     def _skill(self, given):
@@ -1777,6 +1956,8 @@ class Run:
         if port is not None:
             if self.engine.apps and not self.engine.apps.listening(self.where, port):
                 raise T.Failed("Nothing answers on port %d in the container. Start the app in the background first, and check its output." % port)
+            if self.box.offline(self.cid):
+                return "The app on port %d answers, but it isn't open: the user turned the internet off for this chat, and then web apps don't open in the panel. They can open it in the chat's browser, at http://localhost:%d." % (port, port), {"port": port}
             return "The app on port %d is open in the panel next to the chat now. In a narrow window, or while the user looks at something else there, it opens with a click on its name in the chat." % port, {"port": port}
         path = T.full(path)
         size = len(self.box.read_file(self.where, path, most_mb=100))
@@ -1813,19 +1994,27 @@ class Run:
         return now
 
     def _summarize(self, resume=True, unanswered=False, alone=False):
-        """Replace the conversation, as Claude sees it, with a summary Claude writes. The page keeps everything.
+        """Replace the conversation, as the model sees it, with a summary the model writes. The page keeps everything.
         unanswered: what was sent last got no reply, so it goes along with the summary and is answered then."""
         self.set_state("thinking")
         with self.bus.lock:
             chat = self.chat()
-            rows, pending = self.store.sent(self.cid, chat["segment"]), json.loads(chat["pending"])
+            rows, pending = without_blocked(self.store.sent(self.cid, chat["segment"])), json.loads(chat["pending"])
         results = [b for b in pending if b["type"] == "tool_result"]
         last = rows[-1]["content"] if unanswered and rows and rows[-1]["role"] == "user" else []
         # Results go along as text: after a stop, Claude Code no longer has the calls they belong to.
         now = self.engine.chat_info(chat)["model"]
         writer = now if alone else self._writer(chat)
+        n = 1 + max((n for n, r in enumerate(rows) if r["role"] == "assistant" and r["content"] != [{"type": "text", "text": NO_REPLY}]), default=-1)
+        if not n and self.links.link(writer) is not self.links.link(now):  # right after a summary, there is nothing that the one before could tell
+            writer = now
         direct = self.links.direct(writer)
-        messages = rows + [{"role": "user", "content": (results if direct else as_text(results)) + [{"type": "text", "text": SUMMARY}]}]
+        said = rows
+        if self.links.link(writer) is not self.links.link(now):  # what you wrote for the new one is nothing for the one before it
+            last = [b for r in rows[n:] if r["role"] == "user" for b in r["content"]]
+            came = [b for b in last if b["type"] == "tool_result"]
+            said = rows[:n] + ([{"role": "user", "content": came}] if came else [])
+        messages = said + [{"role": "user", "content": (results if direct else as_text(results)) + [{"type": "text", "text": SUMMARY}]}]
         item, self.summing = self.summing or self.add("summary", text="", state="writing"), None
         self.change(item, state="writing")
         text, stop = "", None
@@ -1840,7 +2029,7 @@ class Run:
                         if ev["type"] == "spent":
                             self._spent(writer, ev["usage"])
                         if ev["type"] == "message_delta":
-                            stop = ev["delta"].get("stop_reason")
+                            stop, reason = ev["delta"].get("stop_reason"), ev["delta"].get("stop_details")
                             self._spent(writer, ev.get("usage") or {})
                         if ev["type"] == "content_block_delta" and ev["delta"].get("type") == "text_delta":
                             text += ev["delta"]["text"]
@@ -1858,6 +2047,8 @@ class Run:
             if getattr(e, "used", None):
                 self._spent(writer, e.used)
             self.change(item, state="stopped" if self.cancel.is_set() else "failed")
+            if not self.cancel.is_set() and getattr(e, "kind", "") == "refusal":
+                raise ModelError("refusal", self._no_summary(writer, str(e))) from None
             if not self.cancel.is_set():
                 self.summing = item  # the next try goes there, or a chat that waits for days would fill up with them
                 if writer != now:
@@ -1867,17 +2058,21 @@ class Run:
             self.close = None
         if self.cancel.is_set():
             self.change(item, state="stopped")
+            self.told.wait(20)  # or the stop could hit the next request
             raise Stopped
+        if stop == "refusal":
+            self.change(item, state="failed")
+            raise ModelError("refusal", self._no_summary(writer, reason))
         if not text.strip():
             self.change(item, state="failed")
-            raise ModelError("api_error", "Claude didn't write a summary. The chat is unchanged.")
-        if direct and stop != "end_turn":  # a part of one would be all that is remembered
+            raise ModelError("api_error", "The model didn't write a summary. The chat is unchanged.")
+        if stop == "max_tokens" or direct and stop != "end_turn":  # a part of one would be all that is remembered
             self.change(item, state="failed")
-            raise ModelError("api_error", "Claude didn't finish the summary. The chat is unchanged.")
+            raise ModelError("api_error", "The model didn't finish the summary. The chat is unchanged.")
         blocks = [{"type": "text", "text": AFTER_SUMMARY % text, "back": True}]
         if last:
-            blocks += [{"type": "text", "text": "This came last. It may be missing from the summary, and has no answer yet:", "wake": True}] + [dict(b, back=True) for b in as_text(last)]
-        elif results and resume and not self.finished:  # in the middle of a task
+            blocks += [{"type": "text", "text": CAME_LAST + " It may be missing from the summary, and has no answer yet:", "wake": unanswered}] + [dict(b, back=True) for b in as_text(last)]
+        elif results and resume:  # in the middle of a task
             blocks.append({"type": "text", "text": "Go on with the task from the next step.", "wake": "middle"})
         if self.team.active() or self.team.jobs.active():
             blocks.append({"type": "text", "text": "[This still runs in the background: %s.]" % "; ".join(["the command " + j.called() for j in self.team.jobs.active()] + ["the subagent " + m.called() for m in self.team.active()])})
@@ -1892,6 +2087,3 @@ class Run:
             self.engine.browsers.forget(self.cid)
         self.change(item, state="done")
         self.engine.changed(self.cid)
-
-
-__all__ = ["Engine", "NeedsConfirmation"]

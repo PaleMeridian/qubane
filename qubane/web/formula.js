@@ -231,7 +231,7 @@ const F = {
   HOUR: N((v) => dateOf(v).getUTCHours()), MINUTE: N((v) => dateOf(v).getUTCMinutes()), SECOND: N((v) => dateOf(v).getUTCSeconds()), TODAY: () => { eraOnly(); return Math.floor(nowSerial()); }, NOW: () => { eraOnly(); return nowSerial(); }, DAYS: N((a, b) => Math.floor(a) - Math.floor(b)), EDATE: E((v, m) => later(v, m, false)), EOMONTH: E((v, m) => later(v, m, true)),
   PMT: N((r, n, pv, fv = 0, type = 0) => (r ? -(pv * (1 + r) ** n + fv) * r / ((1 + r * type) * ((1 + r) ** n - 1)) : -(pv + fv) / n)), ISBLANK: E((v) => one(v) === null), ISNUMBER: E((v) => typeof one(v) === "number"), ISTEXT: E((v) => typeof one(v) === "string"), ISLOGICAL: E((v) => typeof one(v) === "boolean"),
 };
-Object.assign(F, { AVERAGEA: undefined, STDEV: F["STDEV.S"], STDEVP: F["STDEV.P"], VAR: F["VAR.S"], VARP: F["VAR.P"], RANK: F["RANK.EQ"], CONCATENATE: F.CONCAT });
+Object.assign(F, { STDEV: F["STDEV.S"], STDEVP: F["STDEV.P"], VAR: F["VAR.S"], VARP: F["VAR.P"], RANK: F["RANK.EQ"], CONCATENATE: F.CONCAT });
 const OF_CELLS = new Set("SUM AVERAGE MIN MAX PRODUCT COUNT COUNTA MEDIAN STDEV STDEVP VAR VARP STDEV.S STDEV.P VAR.S VAR.P LARGE SMALL AND OR XOR".split(" ")); // these skip a text in a cell, but not one that is given to them
 const WITH_ERRORS = new Set("COUNT COUNTA COUNTBLANK ISBLANK ISNUMBER ISTEXT ISLOGICAL".split(" "));
 const SUBTOTALS = [, "AVERAGE", "COUNT", "COUNTA", "MAX", "MIN", "PRODUCT", "STDEV.S", "STDEV.P", "SUM", "VAR.S", "VAR.P"];
@@ -273,7 +273,7 @@ export function evaluate(tree, get, named, here, arrays = false) {
     if (name === "ROW") return a[0] ? ("r1" in a[0] ? a[0].r1 + 1 : (() => { throw new Unknown(name); })()) : here[0] + 1;
     if (name === "COLUMN") return a[0] ? ("c1" in a[0] ? a[0].c1 + 1 : (() => { throw new Unknown(name); })()) : here[1] + 1;
     if (TAKES_ERRORS[name]) return TAKES_ERRORS[name](one(safe(a[0])));
-    if (!Object.hasOwn(F, name) || !F[name]) throw new Unknown(name);
+    if (!Object.hasOwn(F, name)) throw new Unknown(name);
     const before = arrays;
     if (name === "SUMPRODUCT") arrays = true;
     let given;

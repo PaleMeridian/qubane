@@ -30,12 +30,14 @@ class Sheet {
     let r = -1;
     for (const row of kids(this.data, "row")) {
       r = row.hasAttribute("r") ? Number(row.getAttribute("r")) - 1 : r + 1;
+      row.setAttribute("r", r + 1); // some files leave the places out. With them, nothing moves when a cell goes
       this.rows.set(r, row);
       let c = -1;
       for (const node of row.children) {
         if (node.localName !== "c") continue;
         const at = node.hasAttribute("r") && cellAt(node.getAttribute("r"));
         c = at ? at[1] : c + 1;
+        if (!at) node.setAttribute("r", cellName(r, c));
         this.read(r, c, node);
       }
     }
@@ -221,7 +223,7 @@ export class Book {
     for (const s of this.sheets) for (const c of s.formulas) {
       all.push([s, c]);
       if (first(c)) c.due = true;
-      c.refs ??= this.tree(c) && !c.array ? refsOf(this.tree(c), (n) => this.naming(s)(n, [c.r, c.c])) : c.array && this.tree(c) ? refsOf(this.tree(c), (n) => this.naming(s)(n, [c.r, c.c])) : null;
+      c.refs ??= this.tree(c) ? refsOf(this.tree(c), (n) => this.naming(s)(n, [c.r, c.c])) : null;
       if (!c.refs || /\b(INDIRECT|OFFSET)\(/i.test(c.formula)) { blind.push([s, c]); continue; } // nobody knows what it looks at
       for (const ref of c.refs) {
         const t = this.find(ref.sheet, s);
@@ -512,7 +514,7 @@ export async function sheetView({ changed }) {
 
   // -- changing cells
 
-  function remember(s, r, c, t) { // for putting it into Claude's version, when there is one
+  function remember(s, r, c, t) { // for putting it into the model's version, when there is one
     if (!pending.length) before = new Map();
     if (!before.has(s.name)) before.set(s.name, s.cells.size < 300000 ? lines(s) : null);
     pending.push({ sheet: s.name, r, c, t, was: book.text(s.at(r, c)) });
@@ -651,13 +653,13 @@ export async function sheetView({ changed }) {
     node, load, dirty: () => pending.length > 0 || !!input || !!own,
     setEdit(on) { if (!on) { input?.finish(); keep(); } edit = on; line.readOnly = !on; measure(); draw(true); if (on) scroller.focus({ preventScroll: true }); },
     async collect() { if (!pending.length) return null; const sent = pending.length; const data = await book.write(); return { data, done: () => pending.splice(0, sent) }; },
-    async rebase(bytes) { // Claude changed the file as well: your cells are put into its version
+    async rebase(bytes) { // The model changed the file as well: your cells are put into its version
       const list = pending, typing = input && { r: at.r, c: at.c, t: input.value };
       if (typing) { input.remove(); input = null; }
       const place = { ...at }, y = scroller.scrollTop, x = scroller.scrollLeft;
       await load(bytes, true);
       let lost = 0, clash = 0;
-      const moves = new Map(); // rows that Claude moved: where they are now
+      const moves = new Map(); // rows that the model moved: where they are now
       const target = (p, s) => {
         if (book.text(s.at(p.r, p.c)) === p.was && !moves.has(p.sheet) && before.get(p.sheet) && lines(s).length === before.get(p.sheet).length) return p.r;
         if (!before.get(p.sheet)) return p.r;
@@ -677,8 +679,7 @@ export async function sheetView({ changed }) {
       });
       book.touched = book.changedOnce = true; book.settle(() => false); measure(); at = place; draw(true); scroller.scrollTop = y; scroller.scrollLeft = x;
       if (typing) begin(typing.t);
-      return lost ? lost + (lost === 1 ? " cell that you changed has" : " cells that you changed have") + " no place in Claude's version any more, so that is lost." : clash ? "You and Claude changed the same " + (clash === 1 ? "cell" : "cells") + ". Yours " + (clash === 1 ? "is" : "are") + " kept." : null;
+      return lost ? lost + (lost === 1 ? " cell that you changed has" : " cells that you changed have") + " no place in the model's version any more, so that is lost." : clash ? "You and the model changed the same " + (clash === 1 ? "cell" : "cells") + ". Yours " + (clash === 1 ? "is" : "are") + " kept." : null;
     },
-    shown: () => draw(true),
   };
 }

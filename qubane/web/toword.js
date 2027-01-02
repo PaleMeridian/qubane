@@ -55,7 +55,7 @@ function one(n) {
       const sign = bare(c[1])?.textContent.trim();
       if (big(c[0])) return row([n]);
       if (/^[¯‾―_]$/.test(sign)) return wrap("bar", wrap("barPr", value("pos", "bot")) + e(0));
-      return sign === "⏟" ? wrap("groupChr", e(0)) : wrap("limLow", e(0) + wrap("lim", one(c[1])));
+      return sign === "⏟" ? wrap("groupChr", wrap("groupChrPr", value("chr", sign) + value("pos", "bot") + value("vertJc", "top")) + e(0)) : wrap("limLow", e(0) + wrap("lim", one(c[1])));
     }
     case "munderover": return big(c[0]) ? row([n]) : wrap("limUpp", wrap("e", wrap("limLow", e(0) + wrap("lim", one(c[1])))) + wrap("lim", one(c[2])));
     case "mtable": {

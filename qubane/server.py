@@ -24,33 +24,33 @@ import time
 import types
 import urllib.parse
 
-from . import VERSION, desktop, places
+from . import VERSION, desktop, places, windows
 from . import tools as T
 from .engine import Engine
 from .links import KINDS as SERVICES
 from .links import Links, called_after
-from .llm import ModelError
+from .llm import ModelError, too_large
 from .preview import Apps, Previews
-from .sandbox import NeedsConfirmation, SandboxError, gpu_here
+from .sandbox import BITS32, NeedsConfirmation, SandboxError, automatic, gpu_here, machine
 from .settings import CACHES, DEFAULTS, DISKS, PERIODS, SECRET
-from .skills import Exists, from_page
+from .skills import Changed, Exists, from_page
 from .terminal import Terminals
 
 log = logging.getLogger("qubane")
 WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 VENDOR = os.path.join(WEB, "vendor")
-KINDS = {".mjs": "text/javascript; charset=utf-8", ".woff2": "font/woff2", ".ttf": "font/ttf", ".pfb": "application/octet-stream", ".bcmap": "application/octet-stream", ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+KINDS = {".mjs": "text/javascript; charset=utf-8", ".woff2": "font/woff2", ".pfb": "application/octet-stream", ".bcmap": "application/octet-stream", ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png"}
 SAFETY = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; "
                                "font-src 'self' data:; worker-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
     "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Resource-Policy": "same-origin", "Cache-Control": "no-store"}
 MOST = 60 * 1048576
-ON_PAGE = ("anthropic_url", "anthropic_key", "openai_url", "openai_key", "exa_key", "model", "effort", "agent_models", "agent_effort", "tools_off", "instructions", "theme", "messages", "reasoning", "tool_calls", "group_steps", "gpu", "late_tasks", "late_seconds", "agents_at_once", "web_answers", "web_model", "summarize_at_percent", "notify",
+ON_PAGE = ("anthropic_url", "anthropic_key", "openai_url", "openai_key", "exa_key", "model", "effort", "agent_models", "agent_effort", "tools_off", "instructions", "theme", "messages", "reasoning", "tool_calls", "group_steps", "gpu", "late_tasks", "late_seconds", "agents_at_once", "memory_gb", "cpus", "web_answers", "title_model", "web_model", "replaced", "summarize_at_percent", "notify",
            "context_tokens", "idle_stop_minutes", "expire_days", "command_timeout", *DISKS)
 
 
-NAMES = {"agents_at_once": "The number of subagents", "late_seconds": "How late a task may run", "summarize_at_percent": "How full a chat may get", "context_tokens": "The context size", "idle_stop_minutes": "The time until unused containers stop",
+NAMES = {"agents_at_once": "The number of subagents", "memory_gb": "The memory for a chat", "cpus": "The number of cores for a chat", "late_seconds": "How late a task may run", "summarize_at_percent": "How full a chat may get", "context_tokens": "The context size", "idle_stop_minutes": "The time until unused containers stop",
          "expire_days": "The time until unused workspaces are deleted", "command_timeout": "The time a command may take",
          "workspace_mb": "The size of the workspace", "temp_mb": "The size of the temp folder", "changes_mb": "The size for changes to review", "archive_mb": "The size of the archive"}
 
@@ -101,6 +101,18 @@ def themes(data):
     return found
 
 
+def changed_models(now, change):
+    """The models for subagents after one was added, removed or made the first. At least one stays."""
+    now = list(dict.fromkeys(now))
+    if isinstance(change.get("add"), str):
+        now += [change["add"]] * (change["add"] not in now)
+    if "remove" in change:
+        now = [m for m in now if m != change["remove"]] or now
+    if change.get("first") in now:
+        now = [change["first"]] + [m for m in now if m != change["first"]]
+    return now
+
+
 class App:
     def __init__(self, box):
         self.box, self.settings = box, box.settings
@@ -119,14 +131,24 @@ class App:
 
     # Every method below answers one address: (method, pattern) in ROUTES. "body" is the JSON that was sent.
 
-    def state(self, body):
+    def values(self):
+        """The settings as the page has them."""
         s = self.settings
         values = {k: getattr(s, k) for k in ON_PAGE if k not in SECRET}
         values.update({k + "_set": bool(getattr(s, k)) for k in SECRET})
-        values.update(model=self.links.full(s.model), agent_models=list(dict.fromkeys(m and self.links.full(m) for m in s.agent_models)), web_model=s.web_model and self.links.full(s.web_model))
+        values.update(self.links.chosen())
+        return values
+
+    def tell_settings(self):
+        """Every open window learns of them."""
+        with self.engine.bus.lock:
+            self.engine.bus.send({"type": "settings", "chat": None, "settings": self.values()})
+
+    def state(self, body):
+        s = self.settings
         self.links.refresh(6 * 3600)
-        return dict(self.engine.chats(), now=time.time(), settings=values, tools=[{"name": n, "label": label, "about": about.split(". ")[0] + "."} for n, label, about, _ in T.SPECS if n != "background"],
-                    themes=[{k: t[k] for k in ("id", "name", "own")} for t in themes(s.data).values()], models=self.links.models(), links=self.links.shown(), version=VERSION, getting=self.box.images.shown() if self.box.images else [], data=s.data, gpu_here=gpu_here(), drawing="/preview/%s/draw.html" % self.previews.drawing, word="/preview/%s/word.html" % self.previews.word, themes_at=os.path.join(WEB, "themes"), desktop=self.desktop.shown())
+        return dict(self.engine.chats(), now=time.time(), settings=self.values(), tools=[{"name": n, "label": label, "about": about.split(". ")[0] + "."} for n, label, about, _ in T.SPECS if n != "background"],
+                    themes=[{k: t[k] for k in ("id", "name", "own")} for t in themes(s.data).values()], models=self.links.models(), links=self.links.shown(), version=VERSION, getting=self.box.images.shown() if self.box.images else [], data=s.data, gpu_here=gpu_here(), bits32_here=BITS32, machine={"memory_gb": round(machine()[0] / 1024, 1), "cpus": machine()[1], "windows": windows.here(), "automatic": automatic()}, drawing="/preview/%s/draw.html" % self.previews.drawing, word="/preview/%s/word.html" % self.previews.word, themes_at=os.path.join(WEB, "themes"), desktop=self.desktop.shown())
 
     def get_again(self, body, which):
         self.box.images.begin(which)
@@ -134,16 +156,27 @@ class App:
 
     def change_settings(self, body):
         body = {k: v for k, v in body.items() if k in ON_PAGE and not k.startswith(("anthropic_", "openai_"))}
-        if "tools_off" in body and isinstance(body["tools_off"], list):
-            body["tools_off"] = [n for n in body["tools_off"] if n in T.NAMES]
+        if body.get("exa_key"):
+            body["exa_key"] = str(body["exa_key"]).strip()
+            if re.search(r"[^\x21-\x7e]", body["exa_key"] or " "):
+                raise Refused(400, "That isn't a key. It has characters that keys don't have.")
+        off, models = body.get("tools_off"), body.get("agent_models")
+        if isinstance(off, list):
+            body["tools_off"] = [n for n in off if n in T.NAMES]
+        elif isinstance(off, dict):  # only what is different, so that no window undoes what another one changed: {name: is it off}
+            body["tools_off"] = lambda now: [n for n in now if off.get(n) is not False] + [n for n in T.NAMES if off.get(n) is True and n not in now]
+        if isinstance(models, dict):  # the same: {"add", "remove" or "first": a model}
+            body["agent_models"] = lambda now: changed_models([m and self.links.full(m) for m in now], models)
         try:
-            self.settings.save(body)
+            with self.engine.new_defaults():
+                self.settings.save(body)
         except ValueError as e:
             text = re.sub(r"^(\w+) in .*?settings\.json", lambda m: NAMES.get(m.group(1), m.group(1)), str(e))
             raise Refused(400, text)
         if "agents_at_once" in body:
             for run in list(self.engine.runs.values()):
                 run.team.fill()
+        self.tell_settings()
         return self.state({})
 
     def starts(self, body):
@@ -210,6 +243,9 @@ class App:
             self.links.keep(name, models)
         self.links.settle(name)
         self.engine.links_changed()
+        if models is not None:  # else nothing was tried
+            self.links.on_signed(name)
+        self.tell_settings()
         return self.state({})
 
     def tried(self, body, name, old_url, old_key, called="", other=False, saved=""):
@@ -219,6 +255,7 @@ class App:
         url, key = str(body.get("url") or "").strip() or usual, str(body.get("key") or "").strip()
         if "://" not in url:
             url = ("http://" if is_near(url) else "https://") + url
+        url = re.sub(r"(/v\d\w*|/openai)/models/*$", r"\1", re.sub("(/chat)?/completions/*$|/(responses|messages)/*$", "", url))  # the whole address of a request, as many services show it
         try:
             self.settings.check(name + "_url", url)
         except ValueError:
@@ -235,12 +272,17 @@ class App:
             return url, key, None
         if re.search(r"[^\x21-\x7e]", key):
             raise Refused(400, "That isn't a key. It has characters that keys don't have.")
-        link = kind(types.SimpleNamespace(data=self.settings.data), {"id": name, "name": called or (called_after(url) if url != usual else kind.name), "url": url, "key": key})
+        there = types.SimpleNamespace(data=self.settings.data), {"id": name, "name": called or (called_after(url) if url != usual else kind.name), "url": url, "key": key}
+        link = kind(*there)
         try:
-            models = link.check() if hasattr(link, "check") else link.models()
+            models = link.check()
             if not models:
                 raise ModelError("empty", "It works, but it has no models that Qubane can use.")
         except ModelError as e:
+            if e.kind == "other_kind" and other:
+                works = {"anthropic": "openai", "openai": "anthropic"}[name]
+                if SERVICES[works](*there).answers(otherwise=False):
+                    raise Refused(502, "This service works like %s. Choose that under \"Works like\"." % {"anthropic": "Anthropic", "openai": "OpenAI"}[works])
             if e.kind == "authentication_error" and not key:
                 raise Refused(502, "%s wants a key.%s" % (link.name, " The saved one was for another address, so it wasn't sent there." if left else ""))
             raise Refused(502, self.links._clean(link, link.explain(e)).replace(" Check it in Settings, under Connections.", "").replace(" Check it in Settings.", ""))
@@ -263,6 +305,7 @@ class App:
         self.links.forget(name)
         self.links.settle()
         self.engine.links_changed()
+        self.tell_settings()
         return dict(self.state({}), said=said)
 
     def sign_in_to(self, body, name):
@@ -284,10 +327,15 @@ class App:
 
     def came_back(self, query):
         """From ChatGPT's sign-in page."""
-        name = self.links.all["chatgpt"].signed_in(query)
+        try:
+            name = self.links.all["chatgpt"].signed_in(query)
+        except ValueError:  # it can know by now who you are, and then the page offers another account
+            self.engine.links_changed()
+            raise
         self.links.look("chatgpt")
         self.links.settle("chatgpt")
         self.engine.links_changed()
+        self.links.on_signed("chatgpt")
         return name
 
     def new_chat(self, body):
@@ -299,7 +347,7 @@ class App:
     def edit_chat(self, body, cid):
         if "tools_off" in body and not isinstance(body["tools_off"], list):
             raise Refused(400, "tools_off must be a list.")
-        self.engine.edit(cid, **{k: v for k, v in body.items() if k in ("title", "model", "effort", "tools_off", "persistent", "gpu", "offline", "pinned", "place")})
+        self.engine.edit(cid, **{k: v for k, v in body.items() if k in ("title", "model", "effort", "tools_off", "persistent", "gpu", "memory_gb", "cpus", "workspace_gb", "bits32", "offline", "pinned", "place")})
         return {}
 
     def make_place(self, body):
@@ -315,13 +363,16 @@ class App:
     # -- MCP servers
 
     def add_server(self, body):
-        return {"id": self.engine.servers.save(body)}
+        with self.engine.new_defaults():
+            return {"id": self.engine.servers.save(body)}
 
     def paste_servers(self, body):
-        return {"ids": self.engine.servers.paste(str(body.get("text") or ""))}
+        with self.engine.new_defaults():
+            return {"ids": self.engine.servers.paste(str(body.get("text") or ""))}
 
     def edit_server(self, body, sid):
-        return {"id": self.engine.servers.save(body, sid)}
+        with self.engine.new_defaults():
+            return {"id": self.engine.servers.save(body, sid)}
 
     def delete_server(self, body, sid):
         self.engine.servers.delete(sid)
@@ -362,16 +413,23 @@ class App:
         self.engine.skills_changed()
         return {"names": names}
 
+    def get_skills(self, body):
+        """As they are in their folder now, where you can change them too."""
+        return {"skills": self.engine.skills_shown()}
+
     def get_skill(self, body, name):
         skill = self.box.skills.get(name)
         if not skill:
             raise Refused(400, "That skill isn't there any more.")
-        return dict(skill, files=self.box.skills.files(name))
+        return dict(skill, files=self.box.skills.files(name), version=self.box.skills.version(name))
 
     def edit_skill(self, body, name):
         skills = self.box.skills
         if "text" in body:
-            name = skills.save(str(body.get("name") or name), str(body.get("about") or ""), str(body["text"]), before=name)
+            try:
+                name = skills.save(str(body.get("name") or name), str(body.get("about") or ""), str(body["text"]), before=name, seen=body.get("seen"))
+            except Changed as e:
+                raise Refused(412, str(e))  # the page asks, and sends it again without seen
         if "auto" in body:
             skills.set_auto(name, body["auto"])
         self.engine.skills_changed()
@@ -493,7 +551,7 @@ class App:
             except (KeyError, TypeError, binascii.Error):
                 raise Refused(400, "A file didn't arrive completely.")
             kind = T.image_kind(data)
-            if kind and len(data) <= 5 * 1048576:
+            if kind and len(data) <= 5 * 1048576 and not too_large(data):
                 images.append({"type": kind, "data": f["data"], "name": name})
             else:
                 path = self.box.write_new(cid, "/workspace/uploads", name, data)
@@ -595,11 +653,14 @@ class App:
     def usage(self, body, cid):
         self.box.chat(cid)
         self.engine.check_folders(cid)
-        return dict(self.box.usage(cid), container=self.box._status(cid), fill=self.box.store.fill(cid))
+        memory, cpus = self.box.limits(cid)
+        return dict(self.box.usage(cid), container=self.box._status(cid), limits={"memory_gb": round(memory / 1024, 1), "cpus": cpus, "used_mb": self.box.in_use(cid) if self.box._status(cid) == "running" else None}, fill=self.box.store.fill(cid))
 
     def file(self, body, cid):
         """A file from the chat, for the preview panel."""
-        return Raw(self.box.read_file(cid, str(body.get("path") or ""), most_mb=100))
+        if body.get("awake") and self.box._status(cid) != "running":  # only to look whether it's still the same
+            raise Refused(409, "The container isn't running.")
+        return Raw(self.engine.read_file(cid, str(body.get("path") or "")))
 
     def preview(self, body, cid):
         self.box.chat(cid)
@@ -621,7 +682,7 @@ class App:
         b = self.engine.browsers.get(cid)
         if not b:
             raise Refused(400, "The browser isn't running any more.")
-        if what == "size":  # also while Claude has control: it's only about your window
+        if what == "size":  # also while the model has control: it's only about your window
             size = [body.get("width"), body.get("height")]
             if not all(isinstance(n, int) and not isinstance(n, bool) and 0 < n < 20000 for n in size):
                 raise Refused(400, "The size must be two numbers.")
@@ -698,7 +759,7 @@ ROUTES = [(m, re.compile(p + r"\Z"), f) for m, p, f in (
     ("GET", "/api/state", App.state), ("GET", "/api/usage", App.plan), ("GET", "/api/autostart", App.starts), ("POST", "/api/autostart", App.set_start), ("POST", "/api/seen", App.seen), ("POST", "/api/getting/(base|browser)", App.get_again), ("PATCH", "/api/settings", App.change_settings), ("POST", "/api/links/(anthropic|openai)", App.connect), ("DELETE", "/api/links/(claude|chatgpt|grok|antigravity|anthropic|openai|other-[0-9a-f]{6})", App.disconnect), ("POST", "/api/services", App.set_service), ("POST", "/api/services/(other-[0-9a-f]{6})", App.set_service),
     ("POST", "/api/links/(claude|chatgpt|grok|antigravity)/sign-in", App.sign_in_to), ("POST", "/api/links/claude/code", App.sign_in_code), ("DELETE", "/api/links/(claude|grok|antigravity)/sign-in", App.cancel_sign_in),
     ("POST", "/api/places", App.make_place), ("PATCH", "/api/places/([0-9a-f]{8})", App.rename_place), ("DELETE", "/api/places/([0-9a-f]{8})", App.delete_place),
-    ("POST", "/api/skills", App.add_skills), ("POST", "/api/skills/open", App.open_skills), ("GET", "/api/skills/" + SKILL, App.get_skill), ("PATCH", "/api/skills/" + SKILL, App.edit_skill),
+    ("GET", "/api/skills", App.get_skills), ("POST", "/api/skills", App.add_skills), ("POST", "/api/skills/open", App.open_skills), ("GET", "/api/skills/" + SKILL, App.get_skill), ("PATCH", "/api/skills/" + SKILL, App.edit_skill),
     ("DELETE", "/api/skills/" + SKILL, App.delete_skill), ("POST", r"/api/chats/%s/proposed/(\d+)" % CID, App.add_proposed),
     ("POST", "/api/servers", App.add_server), ("POST", "/api/servers/paste", App.paste_servers), ("PATCH", "/api/servers/" + HEX, App.edit_server), ("DELETE", "/api/servers/" + HEX, App.delete_server),
     ("POST", "/api/servers/%s/look" % HEX, App.look_server), ("POST", "/api/servers/%s/sign-in" % HEX, App.sign_in), ("POST", "/api/servers/%s/sign-out" % HEX, App.sign_out),
@@ -789,7 +850,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             title, said, status = "Signing in didn't work", str(e), 400
         page = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Qubane</title><link rel="icon" href="/icon.svg">
 <link rel="stylesheet" href="/themes/light.css"><link rel="stylesheet" href="/themes/dark.css" media="(prefers-color-scheme: dark)"><link rel="stylesheet" href="/style.css">
-<main class="signed-in"><img src="/icon.svg" alt=""><h1>%s</h1><p>%s</p></main></html>""" % (html.escape(title), html.escape(said))
+<main class="signed-in"><img src="/icon.png" alt=""><h1>%s</h1><p>%s</p></main></html>""" % (html.escape(title), html.escape(said))
         self.start(status, "text/html; charset=utf-8", len(page.encode()))
         self.wfile.write(page.encode())
 
@@ -869,7 +930,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             file = found["path"] if found else None
         else:
             name = "index.html" if path == "/" else path[1:]
-            file = os.path.join(WEB, name) if re.fullmatch(r"[a-z-]+\.(html|js|css|svg)", name) else None
+            file = os.path.join(WEB, name) if re.fullmatch(r"[a-z-]+[23]?\.(html|js|css|svg|png)", name) else None
         if not file or not os.path.isfile(file):
             raise Refused(404, "There is nothing at this address.")
         with open(file, "rb") as f:
@@ -943,6 +1004,7 @@ def serve(box, ready=None):
     threading.Thread(target=box.images.prepare, daemon=True).start()
     threading.Thread(target=app.engine.schedule.run_forever, daemon=True).start()
     threading.Thread(target=app.engine.go_on, daemon=True).start()
+    app.engine.servers.mend()
     try:
         if ready:
             ready(app.desktop.address)

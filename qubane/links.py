@@ -14,9 +14,10 @@ import time
 import urllib.parse
 
 from .grok import Grok
-from .llm import CLAUDE_MODELS, Anthropic, ModelError, version
+from .llm import CLAUDE_MODELS, Anthropic, ModelError, newest
 from .openai import ChatGPT, OpenAI
 from .prices import cost
+from .program import Program
 from .sandbox import SandboxError
 from .schedule import when
 from .settings import CACHES
@@ -26,7 +27,6 @@ USUAL = ("claude", "anthropic")  # those with the models above, as long as their
 PLANS = ("claude", "grok", "antigravity")  # those that tell how much of a plan is used
 KINDS = {"anthropic": Anthropic, "openai": OpenAI}
 UNKNOWN, KNOWN = 128000, re.compile(r"claude|gpt-[5-9]|gemini|grok", re.I)  # tokens, and models that hold more
-SMALL = re.compile(r"haiku|luna|nano|flash|(?<![a-z])mini\b", re.I)
 
 
 LIMITED = ("anthropic", "openai")  # those that can have a spending limit, because their prices are known
@@ -63,17 +63,17 @@ def called_after(url):
 class Links:
     def __init__(self, settings, box=None, claude=None):
         self.settings, self.on_change = settings, lambda: None
-        self.all = {"claude": claude} if claude else {}
-        if box is not None and hasattr(box, "_docker"):
-            from .claude_code import ClaudeCode
-            self.all["claude"] = ClaudeCode(settings, box, lambda signed=False: self._changed("claude", signed))
-        for kind in (ChatGPT, Grok):
-            self.all[kind.id] = kind(settings)
+        self.on_signed = lambda name: None  # you signed in to this connection, or gave a key that works
+        self.all = {"chatgpt": ChatGPT(settings)}  # in the order of the page
+        if claude:
+            self.all["claude"] = claude
         if box is not None and hasattr(box, "_docker"):
             from .antigravity import Antigravity
+            from .claude_code import ClaudeCode
+            self.all["claude"] = ClaudeCode(settings, box, lambda signed=False: self._changed("claude", signed))
             self.all["antigravity"] = Antigravity(settings, box, lambda signed=False: self._changed("antigravity", signed))
             self.all["antigravity"].on_size = lambda model, size: self._size("antigravity", model, size)
-        for kind in (Anthropic, OpenAI):
+        for kind in (Grok, OpenAI, Anthropic):
             self.all[kind.id] = kind(settings)
         for service in settings.services:
             self.all[service["id"]] = KINDS[service["kind"]](settings, service)
@@ -84,6 +84,7 @@ class Links:
         self.all["grok"].on_signed = self._grok_signed
         self.file, self.lock, self.busy = os.path.join(settings.data, "models.json"), threading.Lock(), {}
         self.problems = {}
+        self.ended = {}  # programs whose sign-in was refused: {connection: what the page says}. They stay connected, because it can be a mistake
         self.store, self.on_spent = None, lambda: None  # where it's kept what replies cost. Set by the engine
         self.used_up = {}  # plans that were used up: {connection: {"at": when it was asked, "windows", "then": who waits for the answer}}
         try:
@@ -109,23 +110,30 @@ class Links:
 
     def remove_service(self, sid):
         gone, s = lambda m: self.split(m)[0] == sid if m else False, self.settings
-        s.save(dict({"services": [v for v in s.services if v["id"] != sid], "agent_models": [m for m in s.agent_models if not gone(m)] or [""]}, **({"web_model": ""} if gone(s.web_model) else {})))
+        agents = [m for m in s.agent_models if not gone(m)]
+        if gone(s.agent_models[0]):  # the default: then it's the chat's own model, and not the next one, which is perhaps another company's
+            agents = [""] + [m for m in agents if m]
+        s.save(dict({"services": [v for v in s.services if v["id"] != sid], "agent_models": agents}, **{name: "" for name in ("title_model", "web_model") if gone(getattr(s, name))}))
         self.all = {k: v for k, v in self.all.items() if k != sid}
 
     # ---------------------------------------------------------------- whose model it is
 
     def split(self, model):
         """(connection, its own name for the model)"""
+        if not model:
+            return "", ""
         found = re.match(r"(claude|chatgpt|grok|antigravity|anthropic|openai|other-[0-9a-f]{6}):(.+)", model)
         return (found.group(1), found.group(2)) if found else ("claude", model)
 
     def full(self, model):
         """The name as it is in the list of models."""
-        return "%s:%s" % self.split(model)
+        return "%s:%s" % self.split(model) if model else ""
 
     def of(self, model):
         name, own = self.split(model)
         link = self.all.get(name)
+        if not model:
+            raise ModelError("not_connected", "No model is connected. Connect one in Settings.")
         if not link or not link.connected():
             raise ModelError("not_connected", "%s isn't connected. Connect it in Settings, or choose another model." % link.name if link else "The service of this model was removed. Choose another model.")
         return link, own
@@ -157,14 +165,6 @@ class Links:
         link = self.link(model)
         return bool(link and link.direct)
 
-    def small(self, model, strict=False):
-        """The small model of the same connection, for titles and web pages. Without one, the model itself, or with strict none."""
-        name, own = self.split(model)
-        have, mine = [m["id"] for m in self.lists.get(name) or (CLAUDE_MODELS if name in USUAL else ())], self.split(self.settings.small_model)[1]
-        family = own.rpartition("/")[0]  # some services have the models of many companies
-        chosen = mine if mine in have else next((m for m in have if SMALL.search(m) and m.rpartition("/")[0] == family), None if strict else own)
-        return chosen and name + ":" + chosen
-
     # ---------------------------------------------------------------- asking
 
     def _known(self, link, work):
@@ -181,17 +181,37 @@ class Links:
         body = dict(body, model=own)
         if link.direct:
             body.update(by=link.mark(own), called=self.called(link.id + ":" + own), steady=steady)
+        who = link.identity()
         try:
             for event in link.stream(body, session, compact=compact, opened=opened):
                 if event["type"] in ("message_delta", "spent"):
                     self._count(link, own, event.get("usage"))
                 yield event
+            self._signed(link)
             if link.id in self.problems:  # it works again
                 threading.Thread(target=self.look, args=(link.id,), daemon=True).start()
         except ModelError as e:
             self._count(link, own, getattr(e, "used", None))
+            self._signed(link, e, who)
             e.link = link
+            if e.kind == "not_found_error" and self._replace(link.id, own):
+                threading.Thread(target=self.on_change, daemon=True).start()
+            if isinstance(link, Program) and link.over(e):
+                e.kind = "authentication_error"  # some say it only in words
+            elif isinstance(link, Program) and e.kind == "connection" and not link.connected():
+                e.kind, e.args = "not_connected", ("You signed out of %s, so this ended. Connect it again in Settings, or choose another model." % link.name,)
             raise
+
+    def _signed(self, link, e=None, who=None):
+        """Something was asked, and this error came of it, or none. Does the sign-in to a company's program still count?"""
+        if e is None:
+            changed = self.ended.pop(link.id, None)
+        else:  # who asked: you may have signed in anew meanwhile
+            changed = isinstance(link, Program) and link.over(e) and link.identity() is who and self.ended.get(link.id) != link.explain(e)
+            if changed:
+                self.ended[link.id] = link.explain(e)
+        if changed:
+            threading.Thread(target=self.on_change, daemon=True).start()
 
     def mark(self, model):
         link, own = self.of(model)
@@ -203,13 +223,16 @@ class Links:
     def ask(self, model, system, text, timeout=60, most=200):
         """One question without a conversation. Returns the answer and what it used."""
         link, own = self.of(model)
+        who = link.identity()
         self._known(link, lambda: self._may_cost(link, own))
         try:
             said, used = self._known(link, lambda: link.ask(own, system, text, timeout=timeout, most=most))
         except ModelError as e:
             self._count(link, own, getattr(e, "used", None))
+            self._signed(link, e, who)
             raise
         self._count(link, own, used)
+        self._signed(link)
         return said, used
 
     def explain(self, e):
@@ -327,6 +350,7 @@ class Links:
         with self.lock:
             self.lists.pop(name, None)
             self.problems.pop(name, None)
+            self.ended.pop(name, None)
             self.used_up.pop(name, None)
 
     def known(self, model):
@@ -344,7 +368,9 @@ class Links:
         try:
             models = link.models()
             if link.connected() and link.identity() == who and self.all.get(name) is link:  # not changed meanwhile
+                before = {m["id"]: m["name"] for m in self.lists.get(name) or () if m.get("name")}
                 self.keep(name, models)
+                self._replace(name, names=before)
         except (ModelError, SandboxError) as e:
             if link.identity() != who or self.all.get(name) is not link:
                 return
@@ -362,9 +388,12 @@ class Links:
     def _changed(self, name, signed):
         """Something about signing in to a company's program."""
         if signed:
+            self.ended.pop(name, None)
             self.look(name)
             self.settle(name)
         self.on_change()
+        if signed:
+            self.on_signed(name)
 
     def _size(self, name, model, size):
         """How much a model holds, which this connection only tells in a chat."""
@@ -380,25 +409,56 @@ class Links:
             self.problems["grok"] = problem
         self.settle("grok")
         self.on_change()
+        self.on_signed("grok")
 
     def settle(self, name=None):
-        """See that new chats start with a model that is there. name: the connection that was just made."""
-        have = self.models()
-        if not have or any(m["id"] == self.full(self.settings.model) for m in have):
+        """See that new chats start with a model of a connection that is there. name: the one that was just made. It's the one that
+        the service itself starts with, or the first in its list."""
+        have, link = self.models(), self.link(self.settings.model)
+        if not have or link and link.connected():
             return
-        link = self.link(self.settings.model)
-        if link and link.connected():
-            return
-        from_it = [m for m in have if m["link"] == name] or have
-        best = next((m for word in ("opus", "sol") for m in sorted((m for m in from_it if word in m["id"]), key=lambda m: version(m["id"]), reverse=True)), from_it[0])
-        self.settings.save({"model": best["id"]})
+        first = next((m for m in have if m["link"] == name), have[0])
+        usual = next((m["id"] for m in self.lists.get(first["link"]) or () if m.get("usual")), None)
+        self.settings.save({"model": "%s:%s" % (first["link"], usual) if usual else first["id"], "replaced": ""})
+
+    def chosen(self):
+        """The models in your settings, by their names in the list of models."""
+        s = self.settings
+        return {"model": self.full(s.model), "agent_models": list(dict.fromkeys(self.full(m) for m in s.agent_models)), "web_model": self.full(s.web_model),
+                "title_model": s.title_model if s.title_model == "none" else self.full(s.title_model), "replaced": s.replaced}
+
+    def offered(self, model):
+        """Is its connection there, and the model in its list? As long as there is no list, it counts as offered."""
+        link, (name, own) = self.link(model), self.split(model)
+        return bool(link and link.connected()) and (name not in self.lists or any(m["id"] == own for m in self.lists[name]))
+
+    def _replace(self, name, gone=None, names={}):
+        """Models in your settings that this connection doesn't offer any more: the newest of the same kind takes their place, if there
+        is a newer one. gone: one that it has just refused. names: what they were called. Chats keep theirs."""
+        have, said = {m["id"]: m.get("name") or m["id"] for m in self.lists.get(name) or ()}, []
+        def now(model):
+            link, own = self.split(model)
+            new = link == name and (own not in have or own == gone) and newest(own, have)
+            if not new:
+                return model
+            text = "%s isn't offered any more. %s took its place in Settings." % (have.get(own) or names.get(own) or own, have[new])
+            if text not in said:
+                said.append(text)
+            return "%s:%s" % (name, new)
+        with self.lock:
+            s = self.settings
+            changes = {key: now(getattr(s, key)) for key in ("model", "title_model", "web_model")}
+            changes["agent_models"] = list(dict.fromkeys(now(m) for m in s.agent_models))
+            if said:
+                s.save(dict(changes, replaced=" ".join(said)))
+        return bool(said)
 
     # ---------------------------------------------------------------- what the page shows
 
     def shown(self):
         out = []
         for name, link in self.all.items():
-            one = {"id": name, "name": link.name, "connected": link.connected(), "account": link.account(), "problem": self.problems.get(name, ""), "models": len(self.lists.get(name, ()))}
+            one = {"id": name, "name": link.name, "connected": link.connected(), "account": link.account(), "problem": self.ended.get(name) or self.problems.get(name, ""), "over": name in self.ended, "models": len(self.lists.get(name, ()))}
             if name == "chatgpt" and not link.connected():
                 one["before"] = link.have.get("email", "")
             if getattr(link, "keeps", False):
@@ -412,6 +472,14 @@ class Links:
                 one["signing"] = link.shown()
             out.append(one)
         return out
+
+    def tidy(self, there):
+        for link in list(self.all.values()):
+            if hasattr(link, "tidy"):
+                try:
+                    link.tidy(there)
+                except Exception as e:  # it's done with the next chat that is deleted, or at the next start
+                    log.warning("what %s keeps of deleted chats: %s", link.name, e)
 
     def close(self):
         for link in self.all.values():

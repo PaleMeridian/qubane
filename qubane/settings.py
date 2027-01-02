@@ -8,9 +8,9 @@ import threading
 import urllib.parse
 
 DEFAULTS = {
-    "cpus": 4,
-    "memory_gb": 8,                   # never more than three quarters of what WSL has
-    "browser_gb": 3,                  # memory for the browser, which has a container of its own
+    "cpus": 0,                        # processor cores a chat may use, 0 = up to 4
+    "memory_gb": 0,                   # memory a chat may use, 0 = up to 8 and never more than three quarters of what this Linux has
+    "browser_gb": 0,                  # the same for the browser, which has a container of its own, 0 = up to 3
     "max_processes": 2048,
     "workspace_mb": 25 * 1024,        # the most a chat can use. The space is only taken when it's filled
     "temp_mb": 10 * 1024,             # the same for /tmp
@@ -43,14 +43,15 @@ DEFAULTS = {
     "period_openai": "day",
     "exa_url": "https://mcp.exa.ai/mcp",
     "exa_key": "",                    # optional: Exa works without one, with a daily limit
-    "model": "claude-opus-5-6",       # for new chats
-    "small_model": "claude-haiku-5-5",  # writes chat titles, where the chat's connection has it
+    "model": "",                      # for new chats. Empty: none yet, and the first connection brings one
+    "replaced": "",                   # which of your models aren't offered any more, and what took their place. Until you have seen it
+    "title_model": "",                # writes the titles of chats. Empty: the chat's own model. none: nobody, a title is the first words of the message
     "effort": "high",                 # for new chats: low, medium, high, xhigh or max
-    "agent_models": [""],             # for subagents: the first is the default, and with more than one Claude can choose. Empty: the same as the chat
+    "agent_models": [""],             # for subagents: the first is the default, and with more than one the model can choose. Empty: the same as the chat
     "agent_effort": "",
-    "web_answers": True,              # a smaller model answers Claude's questions about long web pages, so they don't fill up the chat
-    "web_model": "",                  # the one that does it. Empty: the small one of the chat's connection
-    "agents_at_once": 4,              # how many subagents of one chat work at the same time
+    "web_answers": True,              # The model's questions about long web pages are answered in a request of their own, so the pages don't fill up the chat
+    "web_model": "",                  # the model that does it. Empty: the chat's own
+    "agents_at_once": 0,              # how many subagents of one chat work at the same time, 0 = 4, or fewer on a small PC
     "gpu": False,                     # true: new chats can use the PC's graphics card
     "tools_off": [],                  # tools that are off in new chats
     "instructions": "",               # your own, added to Qubane's short ones in every chat
@@ -58,7 +59,7 @@ DEFAULTS = {
     "summarize_at_percent": 80,       # summarize a chat when it fills this much of that
     "late_tasks": "run",              # a scheduled task that was missed runs later (run), or not when it's more than late_seconds late (skip)
     "late_seconds": 3600,
-    "messages": "step",               # a message you send while Claude works goes along after the current tool call (step) or when the turn is over (turn)
+    "messages": "step",               # a message you send while the model works goes along after the current tool call (step) or when the turn is over (turn)
     "theme": "auto",
     "reasoning": "closed",            # how reasoning is shown: open or closed
     "tool_calls": "closed",           # the same for tool calls
@@ -67,7 +68,8 @@ DEFAULTS = {
     "web_port": 1184,                 # of the page
 }
 MAY_BE_ZERO = ("late_seconds", "idle_stop_minutes", "expire_days", "min_free_gb")
-MAY_BE_EMPTY = ("anthropic_key", "openai_key", "exa_key", "instructions", "agent_effort", "web_model")
+AUTOMATIC = ("cpus", "memory_gb", "browser_gb", "agents_at_once")  # 0: what suits the PC
+MAY_BE_EMPTY = ("anthropic_key", "openai_key", "exa_key", "instructions", "agent_effort", "model", "title_model", "web_model", "replaced")
 CACHES = {"anthropic": ("1h", "5m"), "openai": ("30m", "12h")}  # how long each kind of API can keep a chat cached. The first is the usual one
 PERIODS = ("day", "week", "month")
 CHOICES = {"cache_anthropic": CACHES["anthropic"], "cache_openai": CACHES["openai"], "period_anthropic": PERIODS, "period_openai": PERIODS, "late_tasks": ("run", "skip"), "messages": ("step", "turn"), "agent_effort": ("", "low", "medium", "high", "xhigh", "max"), "effort": ("low", "medium", "high", "xhigh", "max"), "reasoning": ("open", "closed"), "tool_calls": ("open", "closed")}
@@ -102,6 +104,7 @@ class Settings:
             raise ValueError("%s can't be read: %s" % (self.file, e))
         if not isinstance(values, dict):
             raise ValueError("%s must be a list of settings between { and }." % self.file)
+        values.pop("small_model", None)  # a setting of 1.0.0
         values.update(changes)
         for name, value in values.items():
             self.check(name, value)
@@ -109,9 +112,9 @@ class Settings:
         self.__dict__.update(values)
 
     def save(self, changes):
-        """Change some settings, in settings.json and here."""
+        """Change some settings, in settings.json and here. A value can be a function: it gets what is saved by then."""
         with self.saving:
-            self._save(changes)
+            self._save({name: value(getattr(self, name)) if callable(value) else value for name, value in changes.items()})
 
     def _save(self, changes):
         for name, value in changes.items():
@@ -120,6 +123,7 @@ class Settings:
         if os.path.exists(self.file):
             with open(self.file, encoding="utf-8") as f:
                 values = json.load(f)
+        values.pop("small_model", None)
         values.update(changes)
         new = self.file + ".new"
         with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:  # it holds keys
@@ -139,8 +143,10 @@ class Settings:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not (value == 0 or 0.01 <= value <= 1e6):
                 raise problem("must be an amount in dollars (0 = no limit), without quotes.")
         elif isinstance(default, int):
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0 or value == 0 and name not in MAY_BE_ZERO:
-                raise problem("must be a number%s, without quotes." % (" (0 = never)" if name in MAY_BE_ZERO else " above 0"))
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0 or value == 0 and name not in MAY_BE_ZERO + AUTOMATIC:
+                raise problem("must be a number%s, without quotes." % (" (0 = never)" if name in MAY_BE_ZERO else " (0 = automatic)" if name in AUTOMATIC else " above 0"))
+            if name in ("memory_gb", "browser_gb", "cpus") and 0 < value < 0.5:
+                raise problem("must be 0.5 at least.")
             if isinstance(value, float) and name not in MAY_BE_ZERO + ("cpus", "memory_gb", "browser_gb"):
                 raise problem("must be a whole number.")
             if name == "agents_at_once" and value > 50:

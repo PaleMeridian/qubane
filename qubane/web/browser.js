@@ -1,8 +1,7 @@
-// The live view of the browser Claude uses, and taking control of it.
-import { named } from "/links.js";
+// The live view of the browser the model uses, and taking control of it.
 import { el } from "/md.js";
 import { icon } from "/icons.js";
-import { act as tool, whileSeen } from "/ui.js";
+import { act as tool, encoded, messages, whileSeen } from "/ui.js";
 import { app, closePanel, openPanel, panelOpen } from "/panel.js";
 
 const put = new Set(); // chats where you closed the view: it doesn't open by itself again
@@ -12,7 +11,7 @@ export async function openBrowser(byItself = false) {
   if (byItself && put.has(cid)) return;
   put.delete(cid);
   const send = (what, body) => app.api("POST", "chats/" + cid + "/browser/" + what, body || {});
-  let state = null, over = null, held = 0, queue = [], sending = false, dead = false, mine = false, size = [1280, 800];
+  let state = null, over = null, held = 0, queue = [], pumping = null, leaving = false, dead = false, mine = false, size = [1280, 800];
 
   const canvas = el("canvas", { width: 1280, height: 800, "aria-label": "What the browser shows" });
   const keys = el("textarea", { class: "keys", "aria-label": "The browser. What you type goes to the page. Press Shift+Escape to leave it.", autocomplete: "off", spellcheck: "false", hidden: true });
@@ -42,15 +41,14 @@ export async function openBrowser(byItself = false) {
 
   // ---- what you do goes to the browser in order, a few events at a time
   function push(event) {
-    if (!state?.human) return;
+    if (!state?.human || leaving) return;
     const last = queue[queue.length - 1];
     if (event.t === "move" && last?.t === "move") queue[queue.length - 1] = event;
     else if (event.t === "wheel" && last?.t === "wheel") Object.assign(last, { dx: last.dx + event.dx, dy: last.dy + event.dy });
     else queue.push(event);
-    if (!sending) pump();
+    pumping ??= pump();
   }
   async function pump() {
-    sending = true;
     while (queue.length) {
       const events = queue.splice(0, 200);
       try {
@@ -58,9 +56,9 @@ export async function openBrowser(byItself = false) {
         note.textContent = "";
         if (answer.choose) choose(answer.choose);
         if (answer.copied) navigator.clipboard.writeText(answer.copied).then(() => { note.textContent = "Copied."; setTimeout(() => { if (note.textContent === "Copied.") note.textContent = ""; }, 1500); }, () => { note.textContent = "Your browser didn't allow copying."; });
-      } catch (e) { note.textContent = e.message; queue = []; }
+      } catch (e) { note.textContent = state?.human && !leaving ? e.message : "Some of what you did last didn't get through."; queue = []; }
     }
-    sending = false;
+    pumping = null;
   }
 
   // ---- mouse and keys
@@ -118,6 +116,12 @@ export async function openBrowser(byItself = false) {
     (over.querySelector("[aria-selected=true]") || over.querySelector("button"))?.focus();
   }
 
+  async function giveBack() { // what you did last goes first, but a page that hangs can't hold it up
+    leaving = true;
+    await Promise.race([pumping, new Promise((done) => setTimeout(done, 4000))]);
+    try { await send("release"); } catch (e) { leaving = false; throw e; }
+  }
+
   // ---- everything around the picture
   function show(s) {
     const before = state;
@@ -126,19 +130,18 @@ export async function openBrowser(byItself = false) {
     fit();
     if (!before) tell();
     sized.hidden = !s.fixed;
-    if (s.fixed) sized.replaceChildren(named("Claude set the size to ") + s.width + " x " + s.height + ". ", el("button", { class: "link", type: "button", onclick: () => tell(true) }, "Fill the panel"));
+    if (s.fixed) sized.replaceChildren("The model set the size to " + s.width + " x " + s.height + ". ", el("button", { class: "link", type: "button", onclick: () => tell(true) }, "Fill the panel"));
     who.className = "who" + (s.human ? " yours" : "");
     if (!before || before.human !== s.human || before.blocked !== s.blocked) who.replaceChildren(
-      el("span", {}, s.human ? (s.blocked ? named("You have control. Claude waits for it.") : "You have control.") : named("Claude has control.")),
-      el("button", { class: "button" + (s.human ? " main" : ""), type: "button", onclick: app.attempt(() => { mine = !s.human; return send(s.human ? "release" : "take"); }) }, s.human ? named("Give it back to Claude") : "Take control"));
+      el("span", {}, s.human ? (s.blocked ? "You have control. The model waits for it." : "You have control.") : "The model has control."),
+      el("button", { class: "button" + (s.human ? " main" : ""), type: "button", onclick: app.attempt(() => { mine = !s.human; return s.human ? giveBack() : send("take"); }) }, s.human ? "Give it back to the model" : "Take control"));
     keys.hidden = !s.human;
     if (s.human && !before?.human && mine) keys.focus(); // not in another window that only watches
     if (!s.human && before?.human && document.activeElement === document.body) who.querySelector("button")?.focus();
-    if (!s.human) { over?.remove(); over = null; queue = []; }
+    if (!s.human) { over?.remove(); over = null; queue = []; leaving = false; }
     for (const b of steps) b.disabled = !s.human;
     url.readOnly = !s.human;
     if (document.activeElement !== url) url.value = s.url;
-    bar.classList.toggle("loading", s.loading);
     tabs.replaceChildren(...s.tabs.map((t) => el("span", { class: t.on ? "tab on" : "tab" }, el("button", { type: "button", title: t.title, disabled: !s.human, onclick: () => push({ t: "tab", id: t.id }) }, t.title === "about:blank" ? "Empty page" : t.title), s.human && el("button", { type: "button", "aria-label": "Close " + t.title, onclick: () => push({ t: "close", id: t.id }) }, icon("x")))),
       s.human && tool("plus", "New tab", () => push({ t: "new" })));
     tabs.querySelector(".on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -147,13 +150,13 @@ export async function openBrowser(byItself = false) {
   }
   function extras(s) {
     const out = [];
-    warning.replaceChildren(...(s.scripted && s.human ? [named("Claude ran a script in this page, and it may still be running. Before you type a password, "), el("button", { class: "link", type: "button", onclick: () => push({ t: "reload" }) }, "load the page again"), "."] : []));
+    warning.replaceChildren(...(s.scripted && s.human ? ["The model ran a script in this page, and it may still be running. Before you type a password, ", el("button", { class: "link", type: "button", onclick: () => push({ t: "reload" }) }, "load the page again"), "."] : []));
     if (s.dialog) {
       const text = s.dialog.kind === "prompt" && el("input", { class: "field", value: s.dialog.value, "aria-label": "Answer", readonly: !s.human && "" });
       out.push(el("div", { class: "bar" }, el("p", {}, (s.dialog.kind === "alert" ? "The page says: " : "The page asks: ") + s.dialog.text), text, s.human && el("div", { class: "buttons" }, el("button", { class: "button main", type: "button", onclick: () => push({ t: "dialog", ok: true, text: text ? text.value : "" }) }, "OK"), s.dialog.kind !== "alert" && el("button", { class: "button", type: "button", onclick: () => push({ t: "dialog", ok: false }) }, "Cancel"))));
     }
     if (s.chooser && s.human) out.push(el("div", { class: "bar" }, el("p", {}, "The page asks for a file from you."), el("input", { type: "file", multiple: s.chooser.many, "aria-label": "File", onchange: app.attempt(async (e) => {
-      const files = await Promise.all([...e.target.files].map((f) => new Promise((done, fail) => { const r = new FileReader(); r.onload = () => done({ name: f.name, data: r.result.split(",")[1] || "" }); r.onerror = fail; r.readAsDataURL(f); })));
+      const files = await Promise.all([...e.target.files].map(async (f) => ({ name: f.name, data: await encoded(f) })));
       if (files.length) await send("files", { files });
     }) }), el("button", { class: "button", type: "button", onclick: () => push({ t: "no-files" }) }, "Cancel")));
     bars.replaceChildren(...out);
@@ -165,22 +168,13 @@ export async function openBrowser(byItself = false) {
   async function live(signal) {
     const r = await fetch("/api/chats/" + cid + "/browser/live", { headers: { "X-Qubane-Key": app.key() }, signal });
     if (!r.ok) throw new Error((await r.json()).error);
-    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
-    let rest = "";
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) return;
-      const lines = (rest + value).split("\n");
-      rest = lines.pop();
-      for (const line of lines) {
-        const m = JSON.parse(line);
-        if (m.type === "state") { if (m.state.closed) return; show(m.state); }
-        else if (m.type === "frame") {
-          const picture = await createImageBitmap(new Blob([Uint8Array.from(atob(m.data), (c) => c.charCodeAt(0))], { type: "image/jpeg" }));
-          if (canvas.width !== picture.width || canvas.height !== picture.height) { canvas.width = picture.width; canvas.height = picture.height; }
-          paper.drawImage(picture, 0, 0);
-          picture.close();
-        }
+    for await (const m of messages(r)) {
+      if (m.type === "state") { if (m.state.closed) return; show(m.state); }
+      else if (m.type === "frame") {
+        const picture = await createImageBitmap(new Blob([Uint8Array.from(atob(m.data), (c) => c.charCodeAt(0))], { type: "image/jpeg" }));
+        if (canvas.width !== picture.width || canvas.height !== picture.height) { canvas.width = picture.width; canvas.height = picture.height; }
+        paper.drawImage(picture, 0, 0);
+        picture.close();
       }
     }
   }

@@ -16,37 +16,34 @@ import urllib.parse
 import uuid
 
 from . import completions
-from .llm import EFFORTS, Keyed, ModelError, ask, events, leveled, raw, read, seconds, version, whole, window
+from .llm import EFFORTS, MISSING, NO_LIST, OFF, Keyed, ModelError, ask, events, leveled, levels, raw, read, seconds, too_long, version, whole, window
 
 VERSIONED = re.compile(r"/v\d+\w*(/|$)")  # an address that says itself which version it is, such as https://host/v1beta/openai
-TOO_LONG = re.compile(r"context.{0,3}(length|window)|maximum context|too many tokens|input is too long", re.I)
 
-
-MISSING = (404, 405, 501)  # what a service answers when it doesn't have something
 CLEAR = (400, 401, 402, 413, 422, 429, 502, 503, 504)  # and what isn't about that. The rest can be: many answer 403 or 500 for what they don't have, or send a web page
+FITS, NINE = r"[A-Za-z0-9_-]{1,64}", r"[A-Za-z0-9]{9}"  # how the ids of calls have to look at OpenAI, and at Mistral
+AGAIN = 600  # seconds until a service is asked anew for what it has, when it only seemed not to have it
+BLOCKED = re.compile(r"\w+_policy(_violation)?$|content_filter$")
+FLAGGED = re.compile(r"\b(input|output|prompt|request|message|content)s?\b[^.]{0,80}\b(flagged|violat\w+ [^.]*(polic|guideline|terms))", re.I)
+UNPAID = ("insufficient_quota", "billing_hard_limit_reached", "credit_balance_exhausted", "organization_usage_limit_exceeded", "organization_spend_limit_exceeded", "project_spend_limit_exceeded", "api_key_spend_limit_exceeded")  # trying again doesn't help
 
 
 class OpenAI(Keyed):
     id = kind = "openai"
     name, home = "OpenAI API", "https://api.openai.com/v1"
+    ways, ours = ("/responses", "/chat/completions"), "neither of OpenAI's ways to talk to them: Responses or Chat Completions"
     apart = False  # can results of tools only be text?
+    # What is known of the service. Several requests can find that out at once, so each has its own way in its body: "old", whether it
+    # went through Chat Completions, and "first", the error of Responses after which it did. Only a reply changes what stands here.
     old = None     # does it only have Chat Completions? None as long as that isn't known
     sure = False   # did a reply come in that way?
-    first = None   # the error of Responses, after which it's asked through Chat Completions as well
-
-    def official(self):
-        return self.url.rstrip("/") == self.home
+    until = None   # when to look again, after an error that can have been a passing one
+    finding = threading.Lock()
 
     def _open(self, method, path, body=None, timeout=600, hold=None):
         key = self.key
         url = self.url.rstrip("/")
         return ask(url + ("" if VERSIONED.search(urllib.parse.urlsplit(url).path) else "/v1") + path, method, {"authorization": "Bearer " + key} if key else {}, body, timeout, hold=hold)
-
-    def _has(self, path):
-        """Does the service have this? A request without anything in it costs nothing."""
-        conn, response = self._open("POST", path, {}, timeout=30)
-        with contextlib.closing(conn):
-            return None if response.status >= 500 and response.status not in MISSING or response.status in (401, 403, 429) else response.status not in MISSING  # None: it can't tell now, such as while it starts
 
     # ---------------------------------------------------------------- errors
 
@@ -54,6 +51,7 @@ class OpenAI(Keyed):
         text = raw(response).decode(errors="replace")
         try:
             found = json.loads(text)
+            found = found[0] if isinstance(found, list) and found else found  # Google puts it into a list
             error = found.get("error") if isinstance(found.get("error"), dict) else {"message": found.get("error") or found.get("detail") or found.get("message") or text[:300]}
         except (ValueError, AttributeError):
             error = {"message": "%s answered with status %d%s" % (self.name, response.status, ": " + text[:300] if text.strip() and "<" not in text else ".")}
@@ -66,27 +64,29 @@ class OpenAI(Keyed):
         code, text = str(error.get("code") or error.get("type") or ""), str(error.get("message") or error.get("code") or "unknown error")
         if not status and code.isdigit():  # in the middle of a stream
             status = int(code)
-        if code == "context_length_exceeded" or status in (0, 400, 413) and TOO_LONG.search(text):
+        if status in (0, 400, 413, 422, 500) and too_long(error, text):  # some local servers say it with 500
             return ModelError("invalid_request_error", "prompt is too long: " + text)
+        if BLOCKED.match(code) or status in (0, 400, 403, 451) and FLAGGED.search(text):
+            return ModelError("refusal", text)
         if code == "subscription_sharing_usage_limit_exceeded":
             return ModelError("rate_limit_error", "The limit of your ChatGPT plan for Qubane is reached. ChatGPT's settings show it under Usage.", after=after, final=True)
         if code == "subscription_sharing_user_not_eligible":
             return ModelError("permission_error", "ChatGPT says that this account or workspace can't use its plan in other apps.")
-        if code in ("insufficient_quota", "billing_hard_limit_reached"):
+        if code in UNPAID or error.get("type") == "insufficient_quota":
             return ModelError("billing_error", "Your OpenAI account has no credit left, or reached its spending limit. " + text)
-        kind = "authentication_error" if status == 401 or code in ("invalid_api_key", "subscription_sharing_invalid_user") else "permission_error" if status == 403 else "not_found_error" if status == 404 or code == "model_not_found" \
-            else "rate_limit_error" if status == 429 or "rate_limit" in code else "overloaded_error" if status == 503 or "overloaded" in code or code.endswith("_unavailable") \
+        kind = "authentication_error" if status == 401 or status == 400 and "api key not valid" in text.lower() or code in ("invalid_api_key", "subscription_sharing_invalid_user") else "permission_error" if status == 403 else "not_found_error" if status == 404 or code == "model_not_found" \
+            else "rate_limit_error" if status == 429 or "rate_limit" in code or code == "slow_down" else "overloaded_error" if status == 503 or "overloaded" in code or code.endswith("_unavailable") \
             else "api_error" if status >= 500 or code in ("server_error", "internal_error") or not status and not code else "invalid_request_error"
         wrong = ModelError(kind, text, str(error.get("param") or ""), after)
         wrong.code = code
         return wrong
 
     def adapt(self, e, body):
-        if self._adapt(e, body):
+        if self._adapt(e, body) or self._news(body):  # before anything else is made of it
             return True
-        if self.official() or self.old or self.sure or body.get("both") or str(e).startswith("prompt is too long"):
+        if self.official() or body.get("old") or self._proven() or body.get("both") or str(e).startswith("prompt is too long"):
             return False
-        self.old, self.first, body["both"] = True, e, True  # perhaps it only doesn't know Responses, and says so in its own way
+        body["first"], body["both"] = e, True  # perhaps it only doesn't know Responses, and says so in its own way
         return True
 
     def _adapt(self, e, body):
@@ -95,7 +95,21 @@ class OpenAI(Keyed):
             fresh = not body.get("bare")
             body["bare"] = True
             return fresh
-        if self.old and any(t in text for t in completions.THOUGHTS) and "effort" not in text:
+        if re.search(r"call[ _]?id", text + " " + param) and re.search(r"length of 9|too long|maximum length|pattern", text):  # those of another service's calls
+            rule = NINE if "length of 9" in text else FITS
+            if self.learned.get(model, {}).get("ids") == rule:
+                return False
+            self.learn(model, "ids", rule)
+            return True
+        if re.search(r"role .?user.? after (role )?.?tool|roles must alternate", text) and self.learn(model, "reply after results"):
+            return True
+        shown = lambda b: b["type"] == "kept" and b["by"] == body.get("by") and b["block"].get("type") == "reasoning" and "encrypted_content" not in b["block"]
+        if not body.get("old") and not body.get("bare") and not text.startswith("prompt is too long") and any(shown(b) for m in body["messages"] for b in m["content"]):
+            body["bare"] = True  # perhaps it doesn't take back the reasoning that it showed
+            return True
+        if body.get("old") and "reasoning_content" in text and re.search(r"passed? back|missing", text) and self.learn(model, "wants thoughts"):
+            return True
+        if body.get("old") and any(t in text for t in completions.THOUGHTS) and "effort" not in text:
             fresh, body["bare"] = not body.get("bare"), True
             return fresh
         if "stream_options" in text or "stream_options" in param:
@@ -104,6 +118,8 @@ class OpenAI(Keyed):
             return self.learn(model, "no summary")
         if "effort" in param or "effort" in text:
             return self.learn(model, "efforts", body["sent"]) if leveled(text + " " + getattr(e, "code", "")) and body.get("sent") else self.learn(model, "no effort")
+        if "support" in text and "thinking" in text:
+            return self.learn(model, "no effort" if body.get("old") else "no reasoning")
         if param.startswith("reasoning") or "reasoning" in text:
             return self.learn(model, "no reasoning")
         if "prompt_cache_options" in param or "prompt_cache_options" in text or re.search(r"\bttl\b", text):
@@ -117,17 +133,17 @@ class OpenAI(Keyed):
     def translate(self, body, session):
         model, known = body["model"], self.learned.get(body["model"], {})
         body = self._seen(body)
-        if self.old:
+        if body.get("old"):
             return self._older(body, known)
-        out = {"model": model, "instructions": body["system"], "input": items(whole(body["messages"], None if body.get("bare") else body.get("by"), body.get("after", 0)), self.apart), "store": False, "stream": True}
+        out = {"model": model, "instructions": body["system"], "input": items(whole(body["messages"], None if body.get("bare") else body.get("by"), body.get("after", 0)), self.apart, self._ids(known), known.get("reply after results")), "store": False, "stream": True}
         if body.get("tools"):
             out["tools"] = [{"type": "function", "name": t["name"], "description": t["description"], "parameters": t["input_schema"], "strict": False} for t in body["tools"]]
             if body.get("tool_choice"):
                 out["tool_choice"] = body["tool_choice"]["type"]
         if not known.get("no reasoning"):
             effort = None if known.get("no effort") else self.effort(model, body["output_config"]["effort"])
-            out["reasoning"] = dict({"effort": effort} if effort else {}, **({} if known.get("no summary") else {"summary": "auto"}))
-            if not known.get("no include"):
+            out["reasoning"] = dict({"effort": effort} if effort else {}, **({} if known.get("no summary") else {"summary": "auto"})) if effort != OFF else {"effort": OFF}
+            if effort != OFF and not known.get("no include"):
                 out["include"] = ["reasoning.encrypted_content"]
         if session and not known.get("no prompt_cache_key"):
             out["prompt_cache_key"] = session
@@ -135,8 +151,13 @@ class OpenAI(Keyed):
             out["prompt_cache_options"] = {"ttl": "12h"}
         return out
 
+    def _ids(self, known):
+        """What makes the ids of calls fit. Those of OpenAI, ChatGPT and Grok always do. Others can have longer ones, which they need back as they are."""
+        rule = known.get("ids") or (FITS if self.official() else None)
+        return lambda i: i if not rule or re.fullmatch(rule, i) else hashlib.sha256(i.encode()).hexdigest()[:9] if rule == NINE else "call_" + hashlib.sha256(i.encode()).hexdigest()[:24]
+
     def _older(self, body, known):
-        out = {"model": body["model"], "messages": completions.turns(whole(body["messages"], None if body.get("bare") else body.get("by"), body.get("after", 0)), body["system"]), "stream": True}
+        out = {"model": body["model"], "messages": completions.turns(whole(body["messages"], None if body.get("bare") else body.get("by"), body.get("after", 0)), body["system"], known.get("wants thoughts"), self._ids(known), known.get("reply after results")), "stream": True}
         if not known.get("no usage"):
             out["stream_options"] = {"include_usage": True}
         if body.get("tools"):
@@ -146,42 +167,77 @@ class OpenAI(Keyed):
         effort = None if known.get("no effort") else self.effort(body["model"], body["output_config"]["effort"])
         return dict(out, reasoning_effort=effort) if effort else out
 
+    def _proven(self):
+        """Did a reply come through Responses?"""
+        return self.sure and self.old is False
+
+    def _older_way(self, body):
+        """Does this request go through Chat Completions?"""
+        if self.official():
+            return False
+        if "first" in body:
+            return True
+        with self.finding:
+            if self.until and time.monotonic() > self.until:
+                self.old, self.sure, self.until = None, False, None
+            old = self.old
+        if old is None:
+            has = self._has("/responses")
+            with self.finding:
+                if self.old is None and has is not None:
+                    self.old = not has
+                old = self.old
+        return bool(old)
+
+    def _found(self, body):
+        """A reply came, so what this request went through is there. One through Chat Completions doesn't outweigh one through Responses,
+        unless the service said plainly that it doesn't have that any more."""
+        with self.finding:
+            if not body["old"] or body.get("gone") or not self._proven():
+                self.old, self.sure = body["old"], True
+                if not self.old:
+                    self.until = None
+                elif "first" in body:
+                    status = getattr(body["first"], "status", 0)
+                    self.until = time.monotonic() + AGAIN if status == 200 or status >= 500 and status not in MISSING else None
+
     def once(self, body, session, hold):
-        """Until a reply has come from a service, an error can also mean that it has no Responses. Then it's asked through Chat Completions."""
-        unsure, began = not self.sure and not self.official(), False
+        """Until a reply has come through Responses, an error can also mean that the service doesn't have it. Then it's asked through Chat Completions."""
+        began = False
         try:
             for event in self._once(body, session, hold):
-                began = self.sure = True
+                if not began:
+                    began = True
+                    self._found(body)
                 yield event
         except ModelError as e:
             status = getattr(e, "status", None)
-            if began or not unsure:
+            if began or self.official():
                 raise
-            if self.old:
-                if self.first and status is not None and status not in CLEAR:  # not there either: what it said first counts
-                    first, self.first, self.old = self.first, None, None
+            if "first" in body:
+                if status is not None and status not in CLEAR:  # not there either: what it said first counts
+                    first = body.pop("first")
                     raise first if status in MISSING else e
                 raise
-            if status is None or status in CLEAR or e.kind in ("authentication_error", "rate_limit_error", "billing_error", "overloaded_error"):
+            if body.get("old") and status in MISSING and not self.sure:  # it has neither, such as while it starts
+                self.old = None
+            if body.get("old") or self._proven() or status is None or status in CLEAR or e.kind in ("authentication_error", "rate_limit_error", "billing_error", "overloaded_error"):
                 raise
-            self.old, self.first = True, e
+            body["first"] = e
             yield from self.once(body, session, hold)
 
     def _once(self, body, session, hold):
-        if self.old is None:
-            has = self.official() or self._has("/responses")
-            self.old = None if has is None else not has
+        old = body["old"] = self._older_way(body)
         asked = self.translate(body, session)
-        old = "messages" in asked  # self.old can change while this one is on its way
         conn, response = self._open("POST", "/chat/completions" if old else "/responses", asked, hold=hold)
         with contextlib.closing(conn):
             if response.status in MISSING and not old and not self.official() and self._has("/responses") is False:
-                self.old = True  # it only looked as if it had that, such as while it was starting
+                body["first"], body["gone"] = self._error(response), True  # it only looked as if it had that, such as while it was starting
                 yield from self._once(body, session, hold)
                 return
             if response.status != 200:
                 raise self._error(response)
-            self.old, letters = old, None
+            letters = None
             try:
                 for event in completions.told(response, self.wrong) if old else self.told(response):
                     if "prompt_cache_options" in asked and event.get("usage"):  # these cost more to write
@@ -196,7 +252,7 @@ class OpenAI(Keyed):
 
     def told(self, response):
         """The reply, in the events that Anthropic's API has."""
-        kinds, open_now, calls, said = {}, set(), False, {}
+        kinds, open_now, calls, said, thoughts = {}, set(), False, {}, {}
 
         def start(n, item):
             kind = {"reasoning": "thinking", "message": "text", "function_call": "tool_use"}.get(item.get("type"))
@@ -218,8 +274,9 @@ class OpenAI(Keyed):
             elif kind in ("response.output_text.delta", "response.refusal.delta", "response.function_call_arguments.delta") and n in open_now:
                 yield more(n, event.get("delta") or "")
             elif kind in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta") and n in open_now:
-                yield more(n, event.get("delta") or "")
-            elif kind == "response.reasoning_summary_part.added" and n in open_now and said[n]:
+                if event.get("delta") and thoughts.setdefault(n, kind) == kind:  # some services send the same text as both
+                    yield more(n, event["delta"])
+            elif kind == "response.reasoning_summary_part.added" and n in open_now and said[n] and thoughts.get(n) != "response.reasoning_text.delta":
                 yield more(n, "\n\n")
             elif kind == "response.output_item.done":
                 item = event["item"]
@@ -235,6 +292,9 @@ class OpenAI(Keyed):
                 stop = {"type": "content_block_stop", "index": n}
                 if kinds[n] == "thinking" and item.get("encrypted_content"):
                     stop["kept"] = {"type": "reasoning", "summary": item.get("summary") or [], "encrypted_content": item["encrypted_content"]}
+                elif kinds[n] == "thinking" and not self.official() and any(c.get("text") for c in item.get("content") or []):  # vLLM and llama.cpp show it as it is, and take it back like this
+                    twice = "".join(s.get("text") or "" for s in item.get("summary") or []) == "".join(c.get("text") or "" for c in item["content"])
+                    stop["kept"] = {"type": "reasoning", "summary": [] if twice else item.get("summary") or [], "content": item["content"]}
                 elif kinds[n] == "text" and item.get("phase"):
                     stop["phase"] = item["phase"]
                 yield stop
@@ -247,13 +307,15 @@ class OpenAI(Keyed):
                 return
             elif kind == "response.failed":
                 raise self.wrong((event.get("response") or {}).get("error") or {})
-            elif kind == "error":
-                raise self.wrong(event.get("error") if isinstance(event.get("error"), dict) else event if event.get("message") else {})
+            elif kind == "error" or not kind and event.get("error"):  # llama.cpp doesn't say what kind of event it is
+                error = event.get("error")
+                raise self.wrong(error if isinstance(error, dict) else event if event.get("message") else {"message": error} if error else {})
         raise ModelError("connection", "The connection ended in the middle of a reply.")
 
     def ask(self, model, system, text, timeout=60, most=200):
         """most isn't passed on: a plan doesn't take it, and with a key it would count the thinking as well."""
-        body = {"model": model, "system": system, "messages": [{"role": "user", "content": [{"type": "text", "text": text}]}], "output_config": {"effort": "low"}}
+        body = {"model": model, "system": system, "messages": [{"role": "user", "content": [{"type": "text", "text": text}]}], "output_config": {"effort": OFF},
+                "steady": True}  # nobody asks this again, so keeping it for long would only cost more
         said, used, late = "", {}, []
         timer = threading.Timer(timeout, lambda: [late.append(1), *[c() for c in closers]])
         closers = []
@@ -278,28 +340,18 @@ class OpenAI(Keyed):
     # ---------------------------------------------------------------- models
 
     def models(self):
-        conn, response = self._open("GET", "/models", timeout=20)
-        with contextlib.closing(conn):
-            if response.status != 200:
-                raise self._error(response)
-            found = read(response)
+        found = self._listed()
         try:
-            names = [m["id"] for m in found["data"]]
+            found = found if isinstance(found, list) else found["data"]  # Together has only the list itself
+            names = [m["id"] for m in found]
         except (KeyError, TypeError):
-            raise ModelError("connection", "It answered, but not with a list of models. Is the address right?")
+            raise ModelError("no_list", NO_LIST)
         if not self.official():
-            return [dict({"id": m["id"], "name": m.get("name") or m["id"]}, **({"context": window(m)} if window(m) else {})) for m in found["data"]]
+            return [dict({"id": m["id"], "name": m.get("name") or m["id"]}, **({"context": window(m)} if window(m) else {}), **levels(m)) for m in found]
         # The list also has models for pictures, speech and search, and dated copies of the same ones.
         chat = [n for n in names if re.match(r"gpt-([5-9]|\d\d)|o\d", n) and not re.search(r"image|audio|realtime|live|transcri|tts|search|embed|instruct|whisper|cyber|rosalind|chat-latest", n)]
         chat = [n for n in chat if not (re.search(r"-\d{4}-\d{2}-\d{2}$", n) and n[:-11] in chat)]
         return [described(n) for n in sorted(chat, key=lambda n: (n.startswith("gpt"), version(n), n), reverse=True)]
-
-    def check(self):
-        """Its models, if it has what Qubane needs."""
-        models = self.models()
-        if not self.official() and self._has("/responses") is False and self._has("/chat/completions") is False:
-            raise ModelError("too_old", "This service has models, but neither of OpenAI's ways to talk to them: Responses or Chat Completions. Is the address right?")
-        return models
 
 
 def described(model, name=None):
@@ -311,9 +363,9 @@ def described(model, name=None):
     return out
 
 
-def items(messages, apart=False):
+def items(messages, apart=False, ids=str, between=False):
     """A conversation as the Responses API has it: a flat list, in which calls and results stand on their own.
-    apart: results can only be text, so their pictures come right after them, as if you had sent them."""
+    apart: results can only be text, so their pictures come right after them, as if you had sent them. ids and between: as in completions.turns."""
     out = []
     for m in messages:
         texts = []
@@ -323,15 +375,18 @@ def items(messages, apart=False):
             elif b["type"] == "text":
                 out.append(dict({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": b["text"]}]}, **({"phase": b["phase"]} if b.get("phase") else {})))
             elif b["type"] == "kept":
-                out.append(b["block"])
+                if b["block"].get("type") == "reasoning":  # not what came through Chat Completions, before the service had this
+                    out.append(b["block"])
             elif b["type"] == "tool_use":
-                out.append({"type": "function_call", "call_id": b["id"], "name": b["name"], "arguments": json.dumps(b["input"], ensure_ascii=False)})
+                out.append({"type": "function_call", "call_id": ids(b["id"]), "name": b["name"], "arguments": json.dumps(b["input"], ensure_ascii=False)})
             elif b["type"] == "tool_result" and apart and not isinstance(b["content"], str):
                 seen = [part(c) for c in b["content"] if c["type"] == "image"]
-                out.append({"type": "function_call_output", "call_id": b["tool_use_id"], "output": "\n".join([c["text"] for c in b["content"] if c["type"] == "text"] + (["[The picture follows.]"] if seen else []))})
+                out.append({"type": "function_call_output", "call_id": ids(b["tool_use_id"]), "output": "\n".join([c["text"] for c in b["content"] if c["type"] == "text"] + (["[The picture follows.]"] if seen else []))})
                 texts += [{"type": "input_text", "text": "[From the tool call above:]"}] * bool(seen) + seen
             elif b["type"] == "tool_result":
-                out.append({"type": "function_call_output", "call_id": b["tool_use_id"], "output": b["content"] if isinstance(b["content"], str) else [part(c) for c in b["content"]]})
+                out.append({"type": "function_call_output", "call_id": ids(b["tool_use_id"]), "output": b["content"] if isinstance(b["content"], str) else [part(c) for c in b["content"]]})
+        if texts and between and out and out[-1]["type"] == "function_call_output":
+            out.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": completions.DONE}]})
         if texts:
             out.append({"type": "message", "role": "user", "content": texts})
     return out

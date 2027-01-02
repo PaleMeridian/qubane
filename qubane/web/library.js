@@ -1,13 +1,12 @@
 // Skills and memory: what the settings show of them, and how a chat gets at them.
-import { named, namedUsual } from "/links.js";
 import { el } from "/md.js";
 import { icon } from "/icons.js";
-import { app, attempt, confirmed, dialog, line, pop, say } from "/ui.js";
+import { app, attempt, confirmed, dialog, encoded, line, pop, say } from "/ui.js";
 
 export const happened = new EventTarget(); // tells what is open that skills, memory or tasks have changed
-export const live = (kind, draw) => { // a box that draws itself again when they change, for as long as it's on the page
+export const live = (kind, draw) => { // a box that draws itself again when they change, for as long as it's on the page, or can be there again: the settings show one group at a time
   const box = el("div", { class: "library" });
-  const again = () => { if (box.dataset.shown && !box.isConnected) return happened.removeEventListener(kind, again); box.replaceChildren(...draw().flat().filter(Boolean)); };
+  const again = () => { if (box.dataset.shown && !box.isConnected && !document.querySelector("dialog.settings")) return happened.removeEventListener(kind, again); box.replaceChildren(...draw().flat().filter(Boolean)); };
   happened.addEventListener(kind, again);
   requestAnimationFrame(() => { box.dataset.shown = "1"; });
   again();
@@ -24,18 +23,29 @@ const field = (label, control, hint) => el("label", { class: "row" }, el("span",
 
 // ---------------------------------------------------------------- skills
 
-const WHO = [["claude", "Claude or you"], ["you", "Only you"], ["off", "Off"]];
-const read = (file) => new Promise((done, fail) => { const r = new FileReader(); r.onload = () => done(r.result.slice(r.result.indexOf(",") + 1)); r.onerror = () => fail(new Error("A file could not be read: " + file.name)); r.readAsDataURL(file); });
+const WHO = [["claude", "The model or you"], ["you", "Only you"], ["off", "Off"]];
+// You can also change them in their folder, so they're read again when the settings open or you come back to this window.
+async function readSkills() {
+  if (!app.state?.settings) return;
+  try {
+    const { skills } = await app.api("GET", "skills");
+    if (JSON.stringify(skills) === JSON.stringify(app.state.skills)) return;
+    app.state.skills = skills;
+    happened.dispatchEvent(new Event("skills"));
+  } catch { /* the next time */ }
+}
+addEventListener("focus", readSkills);
 
 async function addFiles(files) {
   if (!files.length) return;
   if (files.reduce((n, f) => n + f.size, 0) > 40 * 1048576) return say("A skill added here can be up to 40 MB. Put larger ones in the skills folder.");
-  const sent = await Promise.all(files.map(async (f) => ({ path: f.webkitRelativePath || f.name, data: await read(f) })));
+  const sent = await Promise.all(files.map(async (f) => ({ path: f.webkitRelativePath || f.name, data: await encoded(f) })));
   const r = await replacing((replace) => app.api("POST", "skills", { files: sent, replace }));
   if (r) say("Added: " + r.names.join(", "));
 }
 
 export function skillsPanel() {
+  readSkills();
   const one = el("input", { type: "file", accept: ".zip,.skill,.md", hidden: true, onchange: attempt(async () => { const files = [...one.files]; one.value = ""; await addFiles(files); }) });
   const folder = el("input", { type: "file", webkitdirectory: true, hidden: true, onchange: attempt(async () => { const files = [...folder.files]; folder.value = ""; await addFiles(files); }) });
   return el("div", {}, one, folder,
@@ -44,7 +54,7 @@ export function skillsPanel() {
       el("button", { class: "button", type: "button", onclick: attempt(async () => { const r = await app.api("POST", "skills/open", {}); if (!r.opened) say("The skills are in " + r.path); }) }, "Open folder")),
     live("skills", () => app.state.skills.length ? app.state.skills.map((s) => el("div", { class: "entry" },
       el("button", { class: "about", type: "button", onclick: attempt(() => skillDialog(s.name)) }, el("strong", {}, s.name), el("span", { class: "hint" }, s.about)),
-      el("select", { "aria-label": "Who can start " + s.name, onchange: attempt((e) => app.api("PATCH", "skills/" + s.name, { auto: e.target.value })) }, ...WHO.map(([v, t]) => el("option", { value: v, selected: v === s.auto }, namedUsual(t))))))
+      el("select", { "aria-label": "Who can start " + s.name, onchange: attempt((e) => app.api("PATCH", "skills/" + s.name, { auto: e.target.value })) }, ...WHO.map(([v, t]) => el("option", { value: v, selected: v === s.auto }, t)))))
       : [el("p", { class: "hint" }, "No skills yet.")]));
 }
 
@@ -55,17 +65,22 @@ async function skillDialog(old) {
   const text = el("textarea", { class: "field code", required: true, value: s.text, spellcheck: "false" });
   const box = dialog({ title: old ? "Skill" : "New skill", cls: "wide-dialog" }, el("form", { class: "inside", onsubmit: attempt(async () => {
     const body = { name: name.value, about: about.value, text: text.value };
-    await app.api(old ? "PATCH" : "POST", "skills" + (old ? "/" + old : ""), body);
+    const send = (seen) => app.api(old ? "PATCH" : "POST", "skills" + (old ? "/" + old : ""), { ...body, seen });
+    try { await send(s.version); } catch (e) {
+      if (e.status !== 412) throw e;
+      if (!(await confirmed("Save over it?", e.message + " What was changed there is lost.", "Save", { danger: true }))) return;
+      await send();
+    }
     box.close();
-  }) }, field("Name", name, "Type / and this name in a message to start it."), field("Description", about, namedUsual("Claude only sees this until the skill starts, and decides by it when to use the skill.")), field("Instructions", text),
+  }) }, field("Name", name, "Type / and this name in a message to start it."), field("Description", about, "The model only sees this until the skill starts, and decides by it when to use the skill."), field("Instructions", text),
     s.files.length > 0 && el("p", { class: "hint" }, "Other files in it: " + s.files.slice(0, 30).join(", ") + (s.files.length > 30 ? " and " + (s.files.length - 30) + " more" : "") + ". Change them in the skills folder."),
     el("div", { class: "buttons" }, old && el("button", { class: "button warn", type: "button", onclick: attempt(async () => { if (!(await confirmed("Delete this skill?", "“" + old + "” is deleted with all its files.", "Delete", { danger: true }))) return; await app.api("DELETE", "skills/" + old); box.close(); }) }, "Delete"), el("span", { class: "space" }),
       el("button", { class: "button main", type: "submit" }, old ? "Save" : "Add skill"))));
   (old ? text : name).focus();
 }
 
-export function proposal(item, p, shown) { // a skill that Claude wrote, in the conversation
-  return el("div", { class: "ask" }, el("h3", {}, p.added ? "You added the skill " + p.names[0] : named("Claude wrote the skill ") + p.names[0]), el("p", { class: "reason" }, p.about), shown,
+export function proposal(item, p, shown) { // a skill that the model wrote, in the conversation
+  return el("div", { class: "ask" }, el("h3", {}, p.added ? "You added the skill " + p.names[0] : "The model wrote the skill " + p.names[0]), el("p", { class: "reason" }, p.about), shown,
     p.others.length > 0 && el("p", { class: "hint" }, "Other files in it: " + p.others.join(", ") + (p.more ? " and " + p.more + " more" : "")),
     !p.added && el("div", { class: "buttons" }, el("button", { class: "button main", type: "button", onclick: attempt(() => replacing((replace) => app.api("POST", "chats/" + app.chat.id + "/proposed/" + item.id, { replace }))) }, "Add skill")));
 }
@@ -125,7 +140,7 @@ export function chatMemory() { // which buckets this chat uses
         const to = e.target, on = to.checked;
         try { await connect(b, on); } catch (error) { to.checked = !on; throw error; }
       }) }))),
-    !app.state.buckets.length && el("p", { class: "hint" }, namedUsual("A memory bucket is a text that Claude keeps between chats, for what you say it's for. It starts empty.")),
+    !app.state.buckets.length && el("p", { class: "hint" }, "A memory bucket is a text that the model keeps between chats, for what you say it's for. It starts empty."),
     app.info()?.tools_off.includes("memory") && el("p", { class: "careful" }, "“Use memory” is off for this chat, under Tools."),
     el("button", { class: "button wide", type: "button", onclick: () => bucketDialog(null, true) }, icon("plus"), "New bucket")])));
   return box;
@@ -137,8 +152,8 @@ export async function bucketDialog(id, use = false) { // use: connect a new one 
   const about = el("input", { class: "field", value: b.about, maxlength: "500", placeholder: "How my tools and scripts really behave" });
   const most = el("input", { class: "field", type: "number", min: 200, max: 200000, required: true, value: b.most });
   const everywhere = el("input", { type: "checkbox", role: "switch", checked: !!b.everywhere });
-  const text = el("textarea", { class: "field code", value: b.text, spellcheck: "false", placeholder: namedUsual("Empty. Claude fills it as it works.") }), count = el("small", {});
-  const tell = () => { count.textContent = text.value.length.toLocaleString() + " of " + Number(most.value).toLocaleString() + " characters"; count.className = text.value.length > Number(most.value) ? "careful" : ""; };
+  const text = el("textarea", { class: "field code", value: b.text, spellcheck: "false", placeholder: "Empty. The model fills it as it works." }), count = el("small", {});
+  const tell = () => { const n = [...text.value].length; count.textContent = n.toLocaleString() + " of " + Number(most.value).toLocaleString() + " characters"; count.className = n > Number(most.value) ? "careful" : ""; };
   text.addEventListener("input", tell);
   most.addEventListener("input", tell);
   tell();
@@ -153,11 +168,11 @@ export async function bucketDialog(id, use = false) { // use: connect a new one 
   });
   const day = (at) => new Date(at * 1000).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
   const box = dialog({ title: id ? "Memory bucket" : "New memory bucket", cls: id ? "wide-dialog" : "small" }, el("form", { class: "inside", onsubmit: save },
-    field("Name", name), field("What it's for", about, namedUsual("Claude only keeps what fits this.")), field("Limit in characters", most, namedUsual("About 4 characters are one token. Claude has to shorten something when it's full.")),
+    field("Name", name), field("What it's for", about, "The model only keeps what fits this."), field("Limit in characters", most, "About 4 characters are one token. The model has to shorten something when it's full."),
     id && !b.everywhere && el("p", { class: "note hint" }, where(app.state.buckets.find((x) => x.id === id) || { chats: [] }) + "."),
-    id && el("label", { class: "row" }, el("span", {}, namedUsual("What Claude remembers")), text, count),
+    id && el("label", { class: "row" }, el("span", {}, "What the model remembers"), text, count),
     el("label", { class: "switch" }, el("span", {}, "Use it in every chat", el("small", { class: "block" }, "Otherwise it's only in the chats you connect it to.")), everywhere),
-    b.earlier.length > 0 && el("details", { class: "earlier" }, el("summary", {}, "Earlier versions"), ...b.earlier.map((t) => el("details", {}, el("summary", {}, day(t.at) + ", before " + (t.by === "you" ? "you" : namedUsual("Claude")) + " changed it"), el("pre", { class: "output" }, t.text || "(empty)"),
+    b.earlier.length > 0 && el("details", { class: "earlier" }, el("summary", {}, "Earlier versions"), ...b.earlier.map((t) => el("details", {}, el("summary", {}, day(t.at) + ", before " + (t.by === "you" ? "you" : "the model") + " changed it"), el("pre", { class: "output" }, t.text || "(empty)"),
       el("button", { class: "link", type: "button", onclick: attempt(async () => { b = await app.api("POST", "memory/" + id + "/restore/" + t.id, {}); text.value = b.text; tell(); say("Brought back."); }) }, "Bring this back")))),
     el("div", { class: "buttons" }, id && el("button", { class: "button warn", type: "button", onclick: attempt(async () => { if (!(await confirmed("Delete this memory?", "“" + b.name + "” and everything in it is deleted.", "Delete", { danger: true }))) return; await app.api("DELETE", "memory/" + id); box.close(); }) }, "Delete"), el("span", { class: "space" }),
       el("button", { class: "button main", type: "submit" }, id ? "Save" : "Make bucket"))));

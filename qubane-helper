@@ -126,8 +126,8 @@ class Chat:
             os.chown(where, 0, 0)
             # discard: space freed in the workspace is given back to the WSL disk
             call("mount", "-t", "ext4", "-o", "loop,nosuid,nodev,noatime,discard", image, where)
-        if which == "workspace" and os.path.isdir(os.path.join(where, "tmp")):  # /tmp was in here before it got its own disk
-            call("rm", "-rf", "--one-file-system", "--", os.path.join(where, "tmp"))
+        elif os.path.getsize(image) < size * 1024 * 1024:
+            self.grow_mounted(image, where, size * 1024 * 1024)
         for name, mode in DISKS[which]:  # also after an interrupted start
             if not os.path.isdir(os.path.join(where, name)):
                 self.mine(os.path.join(where, name), mode)
@@ -135,8 +135,7 @@ class Chat:
     def grow(self, image, size):
         """Enlarge a disk that was made when the setting was lower. When that doesn't work, it's used as it is."""
         try:
-            info = dict(re.findall(r"^(Block count|Block size): +(\d+)", call("dumpe2fs", "-h", image), re.M))
-            if int(info["Block count"]) * int(info["Block size"]) >= size - 1024 * 1024:
+            if self.holds(image) >= size - 1024 * 1024:
                 return
             if call("losetup", "-j", image).strip():  # a program with a view of its own on the mounts still has it open. Changing it now would destroy it
                 raise Problem("another program still uses it")
@@ -146,7 +145,31 @@ class Chat:
             if os.path.getsize(image) < size:
                 os.truncate(image, size)
             call("resize2fs", image)
-        except (Problem, KeyError, OSError) as e:
+        except (Problem, OSError) as e:
+            print("%s was not enlarged: %s" % (os.path.basename(image), e), file=sys.stderr)
+
+    def holds(self, disk):
+        """The size of what is on a disk, which can be less than that of the disk."""
+        info = dict(re.findall(r"^(Block count|Block size): +(\d+)", call("dumpe2fs", "-h", disk), re.M))
+        if len(info) < 2:
+            raise Problem("the disk can't be read")
+        return int(info["Block count"]) * int(info["Block size"])
+
+    def grow_mounted(self, image, where, size):
+        """The same while it's in use. Linux does that itself, so whatever has it open goes on."""
+        device = os.stat(where).st_dev
+        device = "/dev/" + os.path.basename(os.path.realpath("/sys/dev/block/%d:%d" % (os.major(device), os.minor(device))))
+        if device not in call("losetup", "-n", "-O", "NAME", "-j", image).split():
+            raise Problem("the disk is mounted in an unexpected way")
+        before = os.path.getsize(image)
+        try:
+            os.truncate(image, size)
+            call("losetup", "-c", device)
+            call("resize2fs", device)
+        except (Problem, OSError) as e:
+            if self.holds(device) <= before:  # as it was, so that the next start can try it
+                os.truncate(image, before)
+                call("losetup", "-c", device)
             print("%s was not enlarged: %s" % (os.path.basename(image), e), file=sys.stderr)
 
     def disk_down(self, which):
@@ -202,8 +225,7 @@ class Chat:
                 call("mount", kind, path)
 
     def hub_down(self):
-        # The first version of Qubane mounted shared folders inside the chat's own folder.
-        places = self.hub, self.stage, os.path.join(self.dir, "shared"), os.path.join(self.dir, "stage")
+        places = self.hub, self.stage
         for path in reversed([m for m in mounts() if m in places or m.startswith(tuple(p + "/" for p in places))]):
             unmount(path)
         if [m for m in mounts() if m.startswith(self.run + "/")]:
@@ -368,8 +390,8 @@ class Chat:
         out.flush()
 
     def review_drop(self, name):
-        """Take changes back, so the chat sees the real files there again. A JSON list comes in: paths, where "" is everything,
-        or {"path", "seen"}. seen has the stamp of each thing the user saw there: what changed since then, or is new, stays."""
+        """Take changes back, so the chat sees the real files there again. A JSON list comes in: "", which is everything, or
+        {"path", "seen"}. seen has the stamp of each thing the user saw there: what changed since then, or is new, stays."""
         hub, top = self.slot(name)[0], os.path.join(self.review(name), "upper")
         if mounted(hub):
             raise Problem("the folder is in use", BUSY)
@@ -378,7 +400,7 @@ class Chat:
             call("rm", "-rf", "--one-file-system", "--", top)
             return self.mine(top)
         for path in paths:
-            path, seen = (path["path"], path["seen"]) if isinstance(path, dict) else (path, None)
+            path, seen = path["path"], path["seen"]
             parts = path.split("/")
             if not all(p and p not in (".", "..") and "\0" not in p for p in parts):
                 raise Problem("not a path")
@@ -387,13 +409,8 @@ class Chat:
                 for part in parts[:-1]:
                     fds.append(os.open(os.fsencode(part), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1]))
                 last = os.fsencode(parts[-1])
-                if seen is not None:
-                    if not self.take(fds[-1], last, path, seen):
-                        continue
-                elif stat.S_ISDIR(os.stat(last, dir_fd=fds[-1], follow_symlinks=False).st_mode):
-                    shutil.rmtree(last, dir_fd=fds[-1])
-                else:
-                    os.unlink(last, dir_fd=fds[-1])
+                if not self.take(fds[-1], last, path, seen):
+                    continue
                 for n in range(len(parts) - 1, 0, -1):  # folders that are empty now
                     try:
                         os.getxattr("/proc/self/fd/%d" % fds[n], "trusted.overlay.opaque")

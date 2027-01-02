@@ -66,7 +66,7 @@ export function pop(at, { title, cls = "", near = at, up = false, end = false },
   box.showPopover();
   box.place = () => {
     const w = box.offsetWidth, room = up ? r.top - 16 : innerHeight - r.bottom - 16;
-    box.style.maxHeight = Math.max(120, Math.min(560, room)) + "px";
+    box.style.maxHeight = Math.max(120, Math.min(up ? 560 : 800, room)) + "px";
     box.style.left = Math.max(8, Math.min(innerWidth - w - 8, end ? r.right - w : r.left)) + "px";
     if (up) box.style.bottom = innerHeight - r.top + 8 + "px"; else box.style.top = r.bottom + 6 + "px";
   };
@@ -85,10 +85,12 @@ export function dialog({ title, cls = "" }, ...content) {
   delete close.dataset.tip;
   const box = el("dialog", { class: cls, "aria-label": title, onclose: () => box.remove() }, title && el("header", {}, el("h2", {}, title), close), ...content);
   let down = null, typed = false;
+  const since = performance.now();
   box.addEventListener("input", (e) => { typed = typed || !!e.target.closest("form"); });
   box.addEventListener("pointerdown", (e) => { down = e.target; });
   box.addEventListener("click", (e) => { // beside it. Not when only the end of a drag was there
     if (e.target !== box || down !== box || typed && !cls.includes("settings")) return; // what you typed in a form isn't thrown away by a slip
+    if (performance.now() - since < 500) return; // the second half of a double click on what opened it
     const r = box.getBoundingClientRect();
     if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) box.close();
   });
@@ -128,6 +130,15 @@ export const attempt = (work) => async (event) => {
   if (button instanceof HTMLButtonElement) button.disabled = true;
   try { return await work(event); } catch (e) { say(e.message); if (!(e instanceof Problem)) throw e; } finally { if (button instanceof HTMLButtonElement) { button.disabled = false; if (had && document.activeElement === document.body && button.isConnected) button.focus({ preventScroll: true }); } }
 };
+export const encoded = (file) => new Promise((done, fail) => {
+  const r = new FileReader();
+  r.onload = () => done(r.result.slice(r.result.indexOf(",") + 1));
+  r.onerror = () => fail(new Problem("A file could not be read: " + file.name));
+  r.readAsDataURL(file);
+});
+// A number that is found by itself as long as the field is empty. save gets 0 for that.
+export const amount = (usual, min, max, save, now) => el("input", { type: "number", min, max, step: min === 1 ? 1 : "any", value: now || "", placeholder: "Auto: " + Math.round(usual * 10) / 10,
+  onchange: (e) => { if (e.target.checkValidity()) save(Number(e.target.value)); else e.target.reportValidity(); } });
 export const size = (mb) => (mb >= 1024 ? (mb / 1024).toFixed(1) + " GB" : Math.round(mb) + " MB");
 
 // What this browser remembers for the page, and what only this tab does.
@@ -136,6 +147,15 @@ const kept = (where) => ({
   set(name, value) { try { value ? window[where].setItem(name, value) : window[where].removeItem(name); } catch { /* private window */ } },
 });
 export const store = kept("localStorage"), tab = kept("sessionStorage");
+
+export async function* messages(response) { // an answer that goes on: one JSON object per line
+  let rest = "";
+  for await (const text of response.body.pipeThrough(new TextDecoderStream())) {
+    const lines = (rest + text).split("\n");
+    rest = lines.pop();
+    for (const line of lines) yield JSON.parse(line);
+  }
+}
 
 // Follows a stream only while you can see what it's for: a browser allows six connections for all windows of Qubane together.
 export async function whileSeen(node, stop, run) {

@@ -1,8 +1,8 @@
 // The panel on the right: the folders you share with this chat, and the files in its container.
-import { exactName, named, nearest, room } from "/links.js";
+import { EFFORT, exactName, nearest, room } from "/links.js";
 import { el } from "/md.js";
 import { icon, shape } from "/icons.js";
-import { act, app, attempt, confirmed, dialog, line, pop, Problem, say, size, store } from "/ui.js";
+import { act, amount, app, attempt, confirmed, dialog, line, pop, Problem, say, size, store, toggle } from "/ui.js";
 import { hidePanel, panelOpen, review } from "/panel.js";
 import { face, openFile } from "/viewer.js";
 import { openBrowser } from "/browser.js";
@@ -43,7 +43,7 @@ export const stateOf = (f) => (f.gone ? "Not found" : f.changes ? f.changes + (f
 async function losing(work) { // changes that aren't applied yet would be lost
   try { return await work(false); } catch (e) {
     if (!e.confirm) throw e;
-    if (!(await confirmed(named("Give up Claude's changes?"), e.message, "Give them up", { danger: true }))) throw new Problem("Nothing was changed.");
+    if (!(await confirmed("Give up the model's changes?", e.message, "Give them up", { danger: true }))) throw new Problem("Nothing was changed.");
     return work(true);
   }
 }
@@ -72,7 +72,7 @@ export function folderDialog(f) { // without a folder: share a new one
   });
   const box = dialog({ title: "Folder access" }, el("form", { class: "inside", onsubmit: save },
     el("label", { class: "row" }, el("span", {}, "Folder path"), el("input", { class: "field", name: "path", value: f.path, readonly: "" })),
-    el("p", { class: "note hint" }, f.gone ? named("Not found. It was deleted, moved or renamed, so Claude can't reach it. It comes back if the folder does.") : named("Claude sees it as /shared/") + f.name),
+    el("p", { class: "note hint" }, f.gone ? "Not found. It was deleted, moved or renamed, so the model can't reach it. It comes back if the folder does." : "The model sees it as /shared/" + f.name),
     el("label", { class: "row" }, el("span", {}, "Access for this chat"), level), note, careful,
     el("button", { class: "button wide main", type: "submit" }, "Save access"),
     f.level === "review" && !f.gone && el("button", { class: "button wide quiet", type: "button", onclick: () => { box.close(); attempt(() => review(f))(); } }, icon("git-compare"), f.changes ? "Review " + f.changes + (f.changes === 1 ? " change" : " changes") : "Review changes"),
@@ -162,27 +162,41 @@ export function showFiles() {
 
 // ---------------------------------------------------------------- what is known about the chat
 
-const EFFORT = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
 export async function chatInfo(at) {
-  const c = app.info(), id = c.id;
+  const c = { ...app.info() }, id = c.id;
   const rest = el("div", {}, el("p", { class: "hint" }, "Looking..."));
   const box = pop(at, { title: "Chat information", cls: "stats", end: true },
-    el("p", { class: "hint" }, exactName(c.model) + ", " + EFFORT[nearest(c.model, c.effort)].toLowerCase() + " effort"), rest,
+    el("p", { class: "hint" }, exactName(c.model) + ", " + (nearest(c.model, c.effort) === "none" ? "thinking off" : EFFORT[nearest(c.model, c.effort)].toLowerCase() + " effort")), rest,
     line("file-text", "View system prompt", attempt(() => showPrompt(id))));
   if (!box) return;
+  const change = async (what) => { await app.api("PATCH", "chats/" + id, what); Object.assign(c, what); await show().catch((e) => say(e.message)); };
   const show = async () => {
     const u = await app.api("GET", "chats/" + id + "/usage"), running = u.container === "running";
-    const disk = (name, d) => d && el("div", { class: "disk" }, el("span", {}, name), el("span", { class: "hint" }, size(d.used_mb) + " of " + size(d.total_mb)), el("progress", { max: d.total_mb, value: d.used_mb, "aria-label": name }));
+    const l = u.limits, most = app.state.machine, all = app.state.settings;
+    const limit = (label, name, until, usual = all[name] || most.automatic[name]) => el("label", { class: "limit" }, el("span", {}, label), amount(usual, name === "workspace_gb" ? 1 : 0.5, until, attempt((n) => change({ [name]: n })), c[name]));
+    const disk = (name, d) => d && el("div", { class: "disk" }, el("span", {}, name), el("span", { class: "hint" }, size(d.used_mb) + " of " + size(d.total_mb)), el("progress", { max: d.total_mb, value: d.used_mb, "aria-label": name }),
+      d.grows && el("p", { class: "hint" }, "It gets the larger size when the container starts again."),
+      name === "Workspace" && c.workspace_gb > 0 && c.workspace_gb * 1024 < d.total_mb * 0.9 && el("p", { class: "hint" }, "It can't get smaller again."));
     rest.replaceChildren(...[el("hr"), el("div", { class: "disk" }, el("span", {}, "Container"), el("span", { class: "hint" }, running ? "Running" : u.container ? "Stopped until it's needed" : "Made when it's needed")),
-      disk("Workspace", u.workspace), disk("Temporary files", u.temp), disk("Archive", u.archive),
-      running && line("power", "Stop container", attempt(async () => { await app.api("POST", "chats/" + id + "/stop-container"); say("The container is stopped. It starts again when it's needed."); })), el("hr")].filter(Boolean));
+      running && l.used_mb != null && disk("Memory", { used_mb: l.used_mb, total_mb: l.memory_gb * 1024 }), disk("Workspace", u.workspace), disk("Temporary files", u.temp), disk("Archive", u.archive),
+      running && line("power", "Stop container", attempt(async () => { await app.api("POST", "chats/" + id + "/stop-container"); say("The container is stopped. It starts again when it's needed."); })),
+      !c.parent && el("hr"), !c.parent && limit("Memory limit (GB)", "memory_gb", most.memory_gb), !c.parent && limit("Core limit", "cpus", most.cpus), !c.parent && limit("Workspace (GB)", "workspace_gb", 1024, all.workspace_mb / 1024),
+      !c.parent && app.state.bits32_here && el("hr"), !c.parent && app.state.bits32_here && toggle("Allow 32-bit programs", c.bits32, attempt(async (e) => {
+        const on = e.target;
+        on.disabled = true;
+        try { await change({ bits32: on.checked }); } catch (error) { on.checked = !on.checked; throw error; } finally { on.disabled = false; }
+      })), !c.parent && app.state.bits32_here && el("p", { class: "hint beside" }, "They could open a channel to Windows that the firewall doesn't see. Changing it restarts the container."), el("hr")].filter(Boolean));
     box.place();
   };
   await show().catch((e) => rest.replaceChildren(el("p", { class: "problem" }, e.message)));
 }
 async function showPrompt(id) {
   const p = await app.api("GET", "chats/" + id + "/prompt");
-  dialog({ title: "System prompt" }, el("div", { class: "inside" }, el("p", { class: "prompt" }, p.system), el("h3", {}, named("Tools Claude has here")), el("p", { class: "hint" }, p.tools.join(", ") || "None")));
+  const long = (title, ...inside) => el("details", {}, el("summary", {}, title), ...inside.map((text) => el("p", { class: "prompt" }, text)));
+  dialog({ title: "System prompt" }, el("div", { class: "inside told" }, el("p", { class: "prompt" }, p.system),
+    el("h3", {}, "Tools the model has here"), ...(p.tools.length ? p.tools.map((t) => long(t.label, t.text, ...t.inputs.map((i) => i.name + ": " + i.text))) : [el("p", { class: "hint" }, "None")]),
+    el("h3", {}, "Notes in this chat"), ...(p.notes.length ? p.notes.map((text) => long(text.split("\n")[0].replace(/^(.{80}).+$/, "$1…"), text)) : [el("p", { class: "hint" }, "None yet")]),
+    el("h3", {}, "Sent at certain moments"), ...p.moments.map((m) => long(m.when, m.text))));
 }
 
 // ---------------------------------------------------------------- how full the context is

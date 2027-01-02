@@ -1,6 +1,6 @@
 """For the window in which you choose a folder to share: where to begin, and what folders there are.
 
-Only the page gets this. Claude never sees these names: it only hears of a folder when you share it."""
+Only the page gets this. The model never sees these names: it only hears of a folder when you share it."""
 
 import contextlib
 import ntpath

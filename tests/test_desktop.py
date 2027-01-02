@@ -15,7 +15,7 @@ import unittest
 from unittest import mock
 
 from qubane import desktop, server
-from tests.test_chat import Base
+from tests.test_chat import END, Base
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASK = ("tool", "ask_user", {"question": "Which?", "choices": [{"label": "A"}, {"label": "B"}]})
@@ -62,6 +62,7 @@ class Notices(Base):
             self.run_.choose(self.box.store.items(self.cid)[-1]["id"], 0)
             self.assertEqual(self.after(0.8), [])
         self.wait()
+        self.after()  # or the next test would get this notice
 
     def test_an_error(self):
         self.say("Go", [("error", 400, "invalid_request_error", "no")])
@@ -78,7 +79,7 @@ class Notices(Base):
 
     def test_persistent_mode_only_at_its_end(self):
         self.engine.edit(self.cid, persistent=True)
-        self.say("Go", [("text", "a part")], [("text", "more")], [("tool", "finish", {"summary": "all"})])
+        self.say("Go", [("text", "a part")], [("text", "more")], *END("all"))
         self.assertEqual([t for _, t, _ in self.after()], ["Done"])
 
     def test_a_subagent(self):
@@ -370,12 +371,6 @@ class Script(unittest.TestCase):
         for name in copied:
             with open(os.path.join(HERE, "qubane", "web", name), "rb") as f:
                 self.assertEqual(f.read(4), b"\0\0\1\0", name)
-
-    def test_the_words_are_the_same(self):
-        with open(os.path.join(HERE, "tray.ps1")) as f:
-            text = f.read()
-        for word in ("ready", "elsewhere", "tell", "autostart", "failed"):
-            self.assertIn("-eq '%s'" % word, text)
 
 
 if __name__ == "__main__":

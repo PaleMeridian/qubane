@@ -15,13 +15,14 @@ import os
 import queue
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import threading
 import time
 
 from .llm import EFFORTS, LATE, NO_REPLY, Link, ModelError, moment
-from .program import Program
+from .program import Once, Program
 from .sandbox import SandboxError
 
 log = logging.getLogger("qubane")
@@ -268,7 +269,7 @@ class Antigravity(Program, Link):
         self._prepare(box, on_change)
         self.agent, self.door, self.talks = None, None, {}
         self.on_size = lambda model, size: None
-        self.file, self.starting, self.writing = os.path.join(self.folder, "chats.json"), threading.Lock(), threading.Lock()
+        self.file, self.starting, self.writing = os.path.join(self.folder, "chats.json"), Once(), threading.Lock()
         try:
             with open(self.file, encoding="utf-8") as f:
                 self.saved = json.load(f)
@@ -279,7 +280,7 @@ class Antigravity(Program, Link):
         return (self.who or {}).get("email", "")
 
     def explain(self, e):
-        if e.kind == "authentication_error":
+        if self.over(e):
             return AGAIN
         if e.kind == "connection":
             return "Antigravity doesn't answer. %s" % e
@@ -337,30 +338,33 @@ class Antigravity(Program, Link):
         threading.Thread(target=wait, daemon=True).start()
         return door
 
-    def running(self):
-        """agy, running and ready for conversations."""
+    def running(self, stopped=None):
+        """agy, running and ready for conversations. stopped: see Once."""
         if not self.who:
             raise ModelError("authentication_error", AGAIN)
-        with self.starting:
-            if self.agent and self.agent.alive():
-                return self.agent
-            self.up = False
-            self.start()
-            if not self.door:
-                self.door = self._listen_for_tools()
-            self._write(".gemini/config/agents/qubane.md", AGENT)
-            if not os.path.exists(os.path.join(self.folder, ".gemini", "antigravity-cli", "settings.json")):
-                self._write(".gemini/antigravity-cli/settings.json", '{"agentMode": "default", "toolPermission": "request-review"}\n')
-            os.makedirs(os.path.join(self.folder, "work"), exist_ok=True)
-            self.box._docker("exec", self.container, "/opt/get-agy", check=False, timeout=600)
-            agent = Agent(self._command(), self._ended)
-            try:
-                agent.call("initialize", protocolVersion=1, clientCapabilities={}, clientInfo={"name": "qubane", "title": "Qubane", "version": "1"})
-            except ModelError:
-                agent.stop()
-                raise
-            self.agent = agent
-            return agent
+        agent = self.agent
+        return agent if agent and agent.alive() else self.starting(self._run, stopped)
+
+    def _run(self):
+        if self.agent and self.agent.alive():  # just now
+            return self.agent
+        self.up = False
+        self.start()
+        if not self.door:
+            self.door = self._listen_for_tools()
+        self._write(".gemini/config/agents/qubane.md", AGENT)
+        if not os.path.exists(os.path.join(self.folder, ".gemini", "antigravity-cli", "settings.json")):
+            self._write(".gemini/antigravity-cli/settings.json", '{"agentMode": "default", "toolPermission": "request-review"}\n')
+        os.makedirs(os.path.join(self.folder, "work"), exist_ok=True)
+        self.box._docker("exec", self.container, "/opt/get-agy", check=False, timeout=600)
+        agent = Agent(self._command(), self._ended)
+        try:
+            agent.call("initialize", protocolVersion=1, clientCapabilities={}, clientInfo={"name": "qubane", "title": "Qubane", "version": "1"})
+        except ModelError:
+            agent.stop()
+            raise
+        self.agent = agent
+        return agent
 
     def _command(self):
         return ["docker", "exec", "-i", self.container, "agy", "acp", "--agent", "qubane"]
@@ -388,8 +392,9 @@ class Antigravity(Program, Link):
 
     def sign_out(self):
         self.cancel()
+        who, self.who = self.who, None  # first, so that a reply that ends by this knows why
         self.stop()
-        fine = not self.who or not self.ready() or self._once("agy", "logout").returncode == 0
+        fine = not who or not self.ready() or self._once("agy", "logout").returncode == 0
         with contextlib.suppress(OSError):
             os.remove(os.path.join(self.folder, ".gemini", "antigravity-cli", "antigravity-oauth-token"))
         self._forget()
@@ -397,8 +402,8 @@ class Antigravity(Program, Link):
 
     # ---------------------------------------------------------------- conversations
 
-    def _open(self, talk, system, method="session/new", tools=True, **more):
-        agent = self.running()
+    def _open(self, talk, system, method="session/new", tools=True, stopped=None, **more):
+        agent = self.running(stopped)
         talk.system, talk.agent = system, agent
         given = {"mcpServers": [{"name": "qubane", "command": "python3", "args": ["/opt/tools.py", talk.secret], "env": []}] if tools else []}
         got = agent.call(method, cwd="/data/work", _meta={"antigravity": {"eagerMcpServers": ["qubane"], "systemPrompt": {"append": system}}}, **given, **more)
@@ -416,16 +421,44 @@ class Antigravity(Program, Link):
                 raise e if e.kind != "api_error" else ModelError("invalid_request_error", "Antigravity doesn't have the model %s any more. Choose another one." % model)
             talk.model, talk.effort = model, next((o.get("currentValue") for o in got.get("configOptions") or () if o["id"] == "thought_level"), None)
         have = [e for e in EFFORTS if e in (self.limits(model).get("efforts") or ())]
-        best = next((e for e in reversed(have) if EFFORTS.index(e) <= EFFORTS.index(effort)), have[0] if have else None)
+        best = next((e for e in reversed(have) if EFFORTS.index(e) <= (EFFORTS.index(effort) if effort in EFFORTS else 0)), have[0] if have else None)
         if best and talk.effort != best:
             talk.agent.call("session/set_config_option", sessionId=talk.id, configId="thought_level", value=best)
             talk.effort = best
 
     def _keep(self, key, **values):
         with self.writing:
-            self.saved[key] = dict(self.saved.get(key, {}), **values)
-            self._write("chats.json.new", json.dumps(self.saved))
-            os.replace(self.file + ".new", self.file)
+            before = self.saved.get(key, {})
+            if "id" in values and before.get("id") not in (None, values["id"]):
+                values["old"] = before.get("old", []) + [before["id"]]
+            self.saved[key] = dict(before, **values)
+            self._save()
+
+    def _save(self):
+        self._write("chats.json.new", json.dumps(self.saved))
+        os.replace(self.file + ".new", self.file)
+
+    def tidy(self, there):
+        """Delete what agy keeps of chats that are gone, and conversations that no chat goes on with. there: is this chat still there?"""
+        for key in [k for k in list(self.talks) if not there(k)]:
+            self._close(self.talks.pop(key))
+        with self.writing:
+            ids = {i for v in self.saved.values() for i in v.get("old", ())} | {v.get("id") for k, v in self.saved.items() if k and not there(k)}
+            self.saved = {k: {n: x for n, x in v.items() if n != "old"} for k, v in self.saved.items() if k and there(k)}
+            ids -= {v.get("id") for v in self.saved.values()} | {None}
+            if ids:
+                self._save()
+        for folder, folders, files in os.walk(os.path.join(self.folder, ".gemini"), topdown=False):
+            for name in files + folders:
+                if any(i in name for i in ids if len(i) > 15):
+                    path = os.path.join(folder, name)
+                    shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.remove(path)
+
+    def _close(self, talk):
+        if talk.agent and talk.id:
+            talk.agent.talks.pop(talk.id, None)
+            with contextlib.suppress(ModelError):
+                talk.agent.call("session/close", sessionId=talk.id)
 
     def _knows(self, key, rows):
         """Has agy's conversation everything up to the last message, and nothing else?"""
@@ -447,7 +480,7 @@ class Antigravity(Program, Link):
         while not talk.events.empty():
             talk.events.get_nowait()
 
-    def _talk(self, body, key):
+    def _talk(self, body, key, stopped=None):
         """The conversation of this chat, up to the message before the last. Returns it, and what agy doesn't know yet."""
         rows, talk = body["messages"], self.talks.get(key)
         if talk:
@@ -465,14 +498,14 @@ class Antigravity(Program, Link):
                     old.agent.call("session/close", sessionId=old.id)
             if knows:
                 try:
-                    self._open(talk, body["system"], "session/resume", sessionId=self.saved[key]["id"])
+                    self._open(talk, body["system"], "session/resume", stopped=stopped, sessionId=self.saved[key]["id"])
                 except ModelError as e:
                     if e.kind != "api_error":
                         raise
                     log.warning("agy no longer has the chat %s: %s", key, e)
                     knows = False
             if not knows:
-                self._open(talk, body["system"])
+                self._open(talk, body["system"], stopped=stopped)
         talk.set_tools(body["tools"])
         return talk, [] if knows or len(rows) < 2 else said_so_far(rows[:-1])
 
@@ -488,7 +521,7 @@ class Antigravity(Program, Link):
         if opened:
             opened(close)
         try:
-            talk, before = self._talk(body, session)
+            talk, before = self._talk(body, session, stopped)
             self._choose(talk, body["model"], body["output_config"]["effort"])
             now.append(talk)
             if stopped.is_set():
@@ -519,14 +552,13 @@ class Antigravity(Program, Link):
             self._drop(talk)
             results = {}
         blocks = before + [b for b in last["content"] if b.get("tool_use_id") not in results]
-        over = not blocks and any(b.get("end_turn") for b in results.values())
         if known:
             blocks = [{"type": "text", "text": FAILED}]
         had = self.saved.get(session)
         if not compact:
             self._keep(session, id=talk.id, seen=[mark(r) for r in rows], answered=False, failed=False)
         talk.quiet = compact
-        if blocks and not over:
+        if blocks:
             busy = talk.running
             talk.taken.clear()
             self._say(talk, blocks)
@@ -538,19 +570,14 @@ class Antigravity(Program, Link):
             if not talk.finish(call, b.get("content") or "", bool(b.get("is_error"))):  # its time was over just now
                 self._drop(talk)
                 self._say(talk, [b])
-        if over:  # the model said that it's done
-            self._drop(talk)
-            self._keep(session, answered=True)
-            yield {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}}
-            return
         try:
-            yield from self._told(talk, body["model"])
+            why = yield from self._told(talk, body["model"])
         except ModelError as e:
             if not compact:
                 self._keep(session, **(dict(had or {"seen": ["none"]}) if e.final and not known else {"failed": True}))
             raise
-        if not compact:
-            self._keep(session, answered=True)
+        if not compact:  # after a refusal agy leaves the message out, and what came of it. So the next time it gets the whole conversation again
+            self._keep(session, **({"seen": ["none"]} if why == "refusal" else {"answered": True}))
 
     def _say(self, talk, blocks):
         parts, image = [], lambda b: {"type": "image", "mimeType": b["source"]["media_type"], "data": b["source"]["data"]}
@@ -578,7 +605,7 @@ class Antigravity(Program, Link):
             raise
 
     def _told(self, talk, model):
-        """The reply, in the events that Anthropic's API has."""
+        """The reply, in the events that Anthropic's API has. Returns why it ended, when agy's turn is over with it."""
         n, kind, message, used, held = -1, None, None, 0, ""
         delta = {"text": "text_delta", "thinking": "thinking_delta"}
 
@@ -627,9 +654,11 @@ class Antigravity(Program, Link):
                     raise ModelError("authentication_error" if error.get("code") == -32000 else "connection" if error.get("code") == 0 else e.kind, str(e), final=True)  # final: agy didn't take the message
                 if held:
                     raise problem(WARNING.match(held).group(1))
+                if (result or {}).get("stopReason") == "cancelled" and not self.who:  # you signed out, and agy still had the time to say this
+                    raise ModelError("connection", "It was stopped.", final=True)
                 why = {"max_tokens": "max_tokens", "refusal": "refusal"}.get((result or {}).get("stopReason"), "end_turn")
                 yield {"type": "message_delta", "delta": {"stop_reason": why}, "usage": {"input_tokens": used}}
-                return
+                return why
 
     def _cut(self, talk):
         if talk.running and talk.agent:
@@ -662,9 +691,8 @@ class Antigravity(Program, Link):
                 timer.cancel()
         finally:
             self._cut(talk)
-            talk.agent.talks.pop(talk.id, None)
-            with contextlib.suppress(ModelError):
-                talk.agent.tell("session/close", sessionId=talk.id)
+            self._close(talk)
+            self._keep("", old=self.saved.get("", {}).get("old", []) + [talk.id])
 
     def models(self):
         talk = Talk(None)

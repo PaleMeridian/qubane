@@ -1,4 +1,4 @@
-"""Skills, memory buckets and scheduled tasks, with a scripted Claude and no containers."""
+"""Skills, memory buckets and scheduled tasks, with a scripted model and no containers."""
 
 import base64
 import hashlib
@@ -268,7 +268,7 @@ class Extras(Base):
         self.say("One", [("tool", "memory", {"bucket": "A", "new": "x"})], [])
         self.run_.rewind([i["id"] for i in self.box.store.items(self.cid) if i["kind"] == "user"][1])
         self.say("Two")
-        self.assertIn('[Memory "A", version 2', self.sent())  # what Claude saved stays saved, and it's told so
+        self.assertIn('[Memory "A", version 2', self.sent())  # what the model saved stays saved, and it's told so
         self.claude.script[:] = [[("text", "SUMMARY")]]
         self.run_.summarize()
         self.wait()

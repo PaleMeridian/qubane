@@ -1,4 +1,4 @@
-# The image for the browser that Claude uses: Camoucat, a Firefox, with its own fonts. It has nothing else in it.
+# The image for the browser that the model uses: Camoucat, a Firefox, with its own fonts. It has nothing else in it.
 ARG BASE=debian:trixie-slim
 FROM ${BASE}
 

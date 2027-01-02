@@ -1,4 +1,4 @@
-// Markdown to page elements. Text only ever becomes text: no HTML from Claude, a website or a file can get in,
+// Markdown to page elements. Text only ever becomes text: no HTML from the model, a website or a file can get in,
 // links go to http(s) only, and images aren't loaded (one could reach into your home network).
 
 export function el(tag, attributes = {}, ...children) {
@@ -55,8 +55,8 @@ export function inline(text, depth = 0) {
     else if (g.math2 ?? g.math3) out.push(formula(g.math2 ?? g.math3, true));
     else if (g.code !== undefined) out.push(el("code", {}, g.code.replace(/^ (.+) $/s, "$1")));
     else if (g.src !== undefined) out.push(link(g.src, "[image: " + (g.alt || g.src) + "]"));
-    else if (editing && g.text !== undefined) out.push(el("a", { href: /^(https?:|mailto:)/i.test(g.href) ? g.href : null, "data-href": g.href, "data-title": m[0].match(/\s+"[^"\n]*"(?=\)$)/)?.[0] }, ...inner(g.text)));
-    else if (editing && g.bare !== undefined) out.push(el("a", { href: g.bare, "data-href": g.bare }, g.bare));
+    else if (editing && g.text !== undefined) out.push(el("a", { href: /^(https?:|mailto:)/i.test(g.href) ? g.href : null, "data-href": g.href, "data-bare": g.text === g.href, "data-title": m[0].match(/\s+"[^"\n]*"(?=\)$)/)?.[0] }, ...inner(g.text)));
+    else if (editing && g.bare !== undefined) out.push(el("a", { href: g.bare, "data-href": g.bare, "data-bare": true }, g.bare)); // data-bare: what you read is the address
     else if (g.text !== undefined) out.push(link(g.href.replace(/^<|>$/g, ""), ...inner(g.text)));
     else if (g.bare !== undefined) out.push(link(g.bare, g.bare));
     else if (g.strong ?? g.strong2) out.push(el("strong", {}, ...inner(g.strong ?? g.strong2)));
@@ -69,7 +69,7 @@ export function inline(text, depth = 0) {
 }
 const plainly = (text) => (editing ? soft(text) : [text]);
 
-function lines(text) {  // a paragraph's lines, keeping the line breaks Claude wrote on purpose
+function lines(text) {  // a paragraph's lines, keeping the line breaks the model wrote on purpose
   return text.split(/(?: {2,}|\\)\n/).flatMap((part, i) => (i ? [el("br")] : []).concat(inline(part)));
 }
 

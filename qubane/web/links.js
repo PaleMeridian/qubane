@@ -8,7 +8,10 @@ const KEYS = { anthropic: { from: "console.anthropic.com", start: "sk-ant-…" }
 const CACHES = { anthropic: [["1h", "1 hour"], ["5m", "5 minutes"]], openai: [["30m", "30 minutes"], ["12h", "12 hours"]] }; // the usual time comes first
 const PERIODS = [["day", "a day"], ["week", "a week"], ["month", "a month"]], NOW = { day: "today", week: "this week", month: "this month" }; // of spending limits
 const dollars = (n) => "$" + (Number.isInteger(n) ? n : n.toFixed(2));
-const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+export const EFFORT = { none: "Off", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
+const EFFORTS = Object.keys(EFFORT).slice(1);
+export const levels = EFFORTS.map((e) => [e, EFFORT[e]]); // those that every setting offers. Only some models can do without thinking
+export const effortName = (e) => (e === "none" ? "Thinking off" : EFFORT[e]);
 
 // ---------------------------------------------------------------- models
 
@@ -21,7 +24,7 @@ export const exactName = (id) => { const m = model(id), twin = m && app.state.mo
 export const room = (c) => Math.min(app.state.settings.context_tokens, model(c.model)?.context || Infinity);
 // The efforts it has, and the nearest one below when it doesn't have the wanted one.
 export const effortsOf = (id) => model(id)?.efforts || EFFORTS;
-export const nearest = (id, effort) => { const have = effortsOf(id); return have.filter((e) => EFFORTS.indexOf(e) <= EFFORTS.indexOf(effort)).pop() || have[0] || effort; };
+export const nearest = (id, effort) => { const all = effortsOf(id), have = all.filter((e) => e !== "none"); if (effort === "none") return all.includes("none") ? "none" : have[0] || effort; return have.filter((e) => EFFORTS.indexOf(e) <= EFFORTS.indexOf(effort)).pop() || have[0] || effort; };
 // The choices of a menu. With more than one connection, each has a heading.
 export function modelChoices(selected, extra = []) {
   const { models, links } = app.state, one = (m) => el("option", { value: m.id, selected: m.id === selected }, m.name.replace(/^Claude /, ""));
@@ -30,19 +33,9 @@ export function modelChoices(selected, extra = []) {
   return [...lost, ...extra.map(([id, name]) => el("option", { value: id, selected: id === selected }, name)), ...(groups.length > 1 ? groups.map(([name, list]) => el("optgroup", { label: name }, ...list.map(one))) : models.map(one))];
 }
 
-// Who answers in a chat: Claude, ChatGPT, or with other services the model by its name.
-const usual = () => ({ model: app.state.settings?.model || "" }); // outside of a chat: the model of new ones
-export function who(c = app.info() || usual()) {
-  if (!c || /claude|^(claude|anthropic):/i.test(c.model)) return "Claude";
-  const l = app.state.links.find((x) => c.model.startsWith(x.id + ":"));
-  return ["chatgpt", "openai"].includes(l?.id) ? "ChatGPT" : l?.id === "grok" ? "Grok" : l?.id === "antigravity" ? "Gemini" : modelName(c.model).split("/").pop();
-}
-// One of Qubane's own texts, with the right name in it. Never for what you or a model wrote.
-export const namedUsual = (text) => named(text, usual());
-export const named = (text, c) => { const name = who(c); return name === "Claude" ? text : text.replace(/\bClaude\b(?! Code)/g, () => name); };
-const COMPANY = { chatgpt: "OpenAI", openai: "OpenAI", grok: "xAI", antigravity: "Google" };
+const COMPANY = { chatgpt: "OpenAI", openai: "OpenAI", claude: "Anthropic", anthropic: "Anthropic", grok: "xAI", antigravity: "Google" };
 const SIGNED = ["claude", "chatgpt", "grok", "antigravity"]; // those that you sign in to
-export const company = (c) => { const l = app.state.links.find((x) => x.id === model(c.model)?.link); return l?.other ? l.name : COMPANY[l?.id] || "Anthropic"; };
+export const company = (c) => { const l = app.state.links.find((x) => x.id === model(c.model)?.link); return l?.other ? l.name : COMPANY[l?.id] || "its service"; };
 
 // ---------------------------------------------------------------- connecting
 
@@ -88,7 +81,7 @@ function keyDialog(l) {
   const key = el("input", { class: "field", type: "password", autocomplete: "off", placeholder: saved ? "Saved. Type a new one to change it" : about?.start || "" });
   const name = el("input", { class: "field", value: l?.name || "", autocomplete: "off", maxlength: "60" });
   const url = el("input", { class: "field", value: l?.account || "", placeholder: "https://", spellcheck: "false", autocomplete: "off" });
-  const kind = el("select", { class: "field" }, ...[["anthropic", "Anthropic"], ["openai", "OpenAI"]].map(([id, text]) => el("option", { value: id, selected: id === l?.other }, text)));
+  const kind = el("select", { class: "field" }, ...[["openai", "OpenAI"], ["anthropic", "Anthropic"]].map(([id, text]) => el("option", { value: id, selected: id === l?.other }, text)));
   const hint = el("small", {}), tell = () => { hint.textContent = kind.value === "openai" ? "Any server with OpenAI's Responses or Chat Completions API, such as OpenRouter, Ollama, LM Studio or vLLM." : "It needs the Messages API, as OpenRouter and most Claude proxies have."; };
   const cache = el("select", { class: "field" }), lasts = () => { const of = l?.id in KEYS ? l.id : kind.value; cache.replaceChildren(...CACHES[of].map(([id, text]) => el("option", { value: id, selected: id === l?.cache }, text))); };
   kind.addEventListener("change", () => { tell(); lasts(); }); tell(); lasts();
@@ -129,14 +122,16 @@ async function leave(l) {
 
 const models = (n) => n + (n === 1 ? " model" : " models");
 export function linksPanel() {
-  return live("links", () => [...app.state.links.map((l) => {
+  const signs = (l) => SIGNED.includes(l.id), part = (name, links) => links.length ? [el("h4", {}, name), ...links.map(entry)] : [];
+  function entry(l) {
     const signed = SIGNED.includes(l.id), state = [l.other && l.account.replace(/^https?:\/\//, "") !== l.name ? l.account.replace(/^https?:\/\//, "") : !l.other && l.account, l.models && models(l.models), ["anthropic", "openai"].includes(l.id) && "paid by use", l.limit && "$" + (l.limit.until * 1000 > Date.now() ? l.limit.spent : 0).toFixed(2) + " of " + dollars(l.limit.dollars) + " " + NOW[l.limit.every], l.other && "works like " + (l.other === "openai" ? "OpenAI" : "Anthropic")].filter(Boolean).join(", ");
     return el("div", { class: "connection" }, el("div", { class: "entry" },
       el("div", { class: "about" }, el("strong", {}, l.name), el("span", { class: "hint" }, l.connected ? state || "Connected" : ABOUT[l.id])),
-      l.connected ? (signed ? el("button", { class: "button small", type: "button", onclick: attempt(() => leave(l)) }, "Sign out") : el("button", { class: "button small", type: "button", onclick: () => keyDialog(l) }, "Edit"))
-        : !(l.signing && l.signing.step !== "failed") && el("button", { class: "button small", type: "button", onclick: signed ? attempt(() => signIn(l.id)) : () => keyDialog(l) }, signed ? "Sign in" : "Add key")),
+      l.connected && (signed ? el("button", { class: "button small", type: "button", onclick: attempt(() => leave(l)) }, "Sign out") : el("button", { class: "button small", type: "button", onclick: () => keyDialog(l) }, "Edit")),
+      (!l.connected || l.over) && !(l.signing && l.signing.step !== "failed") && el("button", { class: "button small", type: "button", onclick: signed ? attempt(() => signIn(l.id)) : () => keyDialog(l) }, signed ? "Sign in" : "Add key")),
     l.before && el("p", { class: "hint" }, "Last time: " + l.before + ". ", el("button", { class: "link", type: "button", onclick: attempt(() => signIn("chatgpt", { other: true })) }, "Use another account")),
-    l.signing && (l.id === "grok" ? grokSteps(l) : programSteps(l)), l.connected && l.problem && el("p", { class: "problem" }, l.problem));
-  }), el("div", { class: "connection" }, el("div", { class: "entry" }, el("div", { class: "about" }, el("strong", {}, "Another service"), el("span", { class: "hint" }, "Works like Anthropic's or OpenAI's API, such as OpenRouter or your own server")),
+    l.signing && (l.id === "grok" ? grokSteps(l) : programSteps(l)), l.connected && l.problem && !(l.over && l.signing) && el("p", { class: "problem" }, l.problem));
+  }
+  return live("links", () => [...part("Sign in with an account", app.state.links.filter(signs)), ...part("Use a key", app.state.links.filter((l) => !signs(l))), el("div", { class: "connection" }, el("div", { class: "entry" }, el("div", { class: "about" }, el("strong", {}, "Another service"), el("span", { class: "hint" }, "Works like OpenAI's or Anthropic's API, such as OpenRouter or your own server")),
     el("button", { class: "button small", type: "button", onclick: () => keyDialog() }, "Add")))]);
 }

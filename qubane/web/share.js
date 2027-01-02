@@ -1,11 +1,10 @@
 // Choosing a folder to share: one you shared before, one you look for, or a path you type. Only you see these folders.
 import { el } from "/md.js";
 import { icon } from "/icons.js";
-import { named } from "/links.js";
 import { act, app, attempt, confirmed, dialog } from "/ui.js";
 
 export const LEVEL = { read: "Read-only", review: "Review changes", write: "Direct write" };
-export const ABOUT = { read: "Claude can read what's in this folder, and nothing beside it.", review: "Claude works on a layer of its own. You decide which changes reach the real folder.", write: "Changes happen in the real folder at once. There is no undo." };
+export const ABOUT = { read: "The model can read what's in this folder, and nothing beside it.", review: "The model works on a layer of its own. You decide which changes reach the real folder.", write: "Changes happen in the real folder at once. There is no undo." };
 const KINDS = { folder: "folder", drive: "archive", linux: "square-terminal", recent: "calendar-clock" };
 
 export const nameOf = (path) => path.split(/[\\/]/).filter(Boolean).pop() || path;
@@ -15,22 +14,22 @@ export const recentRow = (r, more, right) => el("button", { type: "button", clas
 export async function sure(path, level) { // direct write has no undo, so its risks come first
   if (level !== "write") return true;
   const { warnings } = await app.api("POST", "chats/" + app.chat.id + "/look", { path, level });
-  return !warnings.length || confirmed(named("Let Claude change this folder?"), warnings.join(" "), "Allow direct write");
+  return !warnings.length || confirmed("Let the model change this folder?", warnings.join(" "), "Allow direct write");
 }
 
 export function levelSelect(level) {
   return el("select", { class: "field", name: "level", "aria-label": "Access for this chat" }, ...Object.entries(LEVEL).map(([v, t]) => el("option", { value: v, selected: v === level }, t)));
 }
 
-// pick(path, level): instead of sharing it at once, such as for a question Claude asked. from: where to begin.
-export function shareDialog({ pick, level: first = "read" } = {}) {
+// pick(path): instead of sharing it at once, such as for a question the model asked.
+export function shareDialog({ pick } = {}) {
   const id = app.chat.id, path = el("input", { class: "field", name: "path", placeholder: "Choose a folder, or type its path", spellcheck: "false", autocomplete: "off", "aria-label": "Folder path" });
-  const level = levelSelect(first), note = el("p", { class: "hint" }), careful = el("div", { role: "status" });
+  const level = levelSelect("read"), note = el("p", { class: "hint" }), careful = el("div", { role: "status" });
   const side = el("div", { class: "places" }), list = el("div", { class: "browse" });
   let turn = 0, view = 0, chosen = false, recent = [];
   const look = async () => {
     const mine = ++turn;
-    note.textContent = named(ABOUT[level.value]);
+    note.textContent = ABOUT[level.value];
     note.classList.toggle("careful", level.value === "write");
     if (!path.value.trim()) return careful.replaceChildren();
     let texts;
@@ -39,7 +38,7 @@ export function shareDialog({ pick, level: first = "read" } = {}) {
   };
   const take = (p, access) => { // this one is chosen
     path.value = p;
-    if (!chosen) level.value = access || first;
+    if (!chosen) level.value = access || "read";
     for (const b of list.querySelectorAll(".file-row")) b.setAttribute("aria-pressed", b.dataset.path === p);
     look();
   };
@@ -69,7 +68,7 @@ export function shareDialog({ pick, level: first = "read" } = {}) {
   };
   const share = attempt(async () => {
     if (!path.value.trim()) { careful.replaceChildren(el("p", { class: "careful" }, "Choose a folder first.")); return path.focus(); }
-    if (pick) { await pick(path.value.trim(), level.value); return box.close(); }
+    if (pick) { await pick(path.value); return box.close(); }
     const body = { path: path.value, level: level.value };
     if (!(await sure(body.path, body.level))) return;
     try { await app.api("POST", "chats/" + id + "/folders", body); } catch (x) {

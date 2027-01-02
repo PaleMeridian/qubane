@@ -1,4 +1,4 @@
-"""Showing what Claude made: files in the preview panel, and web apps that run in a container.
+"""Showing what the model made: files in the preview panel, and web apps that run in a container.
 
 Pages from a chat are not trusted. They get an address nobody can guess, run in a sandbox without access to
 Qubane's page, and can load nothing from elsewhere: the browser is on Windows, so it could reach your home network."""
@@ -221,7 +221,7 @@ class Apps:
             t = self.tunnels.get(cid)
             if not t or not t.alive():
                 if self.box._status(cid) != "running":
-                    raise SandboxError("The container isn't running, so the app isn't either. Ask Claude to start it again.")
+                    raise SandboxError("The container isn't running, so the app isn't either. Ask the model to start it again.")
                 t = self.tunnels[cid] = Tunnel(self.box.container(cid))
             return t
 
@@ -412,6 +412,3 @@ KINDS = {"pdf": "pdf", "html": "html", "htm": "html", "svg": "image", "png": "im
 
 def kind_of(path):
     return KINDS.get(posixpath.basename(path).rpartition(".")[2].lower(), "text")
-
-
-__all__ = ["Apps", "Previews", "kind_of"]

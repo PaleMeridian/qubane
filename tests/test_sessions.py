@@ -23,8 +23,11 @@ try:
 except ImportError:
     raise unittest.SkipTest("needs claude-agent-sdk and aiohttp")
 
+from qubane.llm import is_message
+from tests.claude_rules import envelope
+
 SHELL = {"name": "shell", "description": "Run a command", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}
-WEB = {"name": "WebSearch", "description": "The app's own search", "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}}
+WEB = {"name": "WebSearch", "description": "Qubane's own search", "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}}
 
 
 PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
@@ -90,6 +93,19 @@ class FakeAnthropic:
                     await asyncio.sleep(0 if text == "BADCALL" else 0.05)
                 await send("content_block_stop", index=0)
                 stop = "tool_use"
+            elif text == "UPDATE":
+                await send("content_block_start", index=0, content_block={"type": "thinking", "thinking": "", "signature": ""})
+                await send("content_block_delta", index=0, delta={"type": "thinking_delta", "thinking": "Found it."})
+                await send("content_block_delta", index=0, delta={"type": "signature_delta", "signature": envelope(b"narration")})
+                await send("content_block_stop", index=0)
+                await send("content_block_start", index=1, content_block={"type": "tool_use", "id": "toolu_" + os.urandom(6).hex(), "name": "mcp__work__shell", "input": {}})
+                await send("content_block_delta", index=1, delta={"type": "input_json_delta", "partial_json": '{"command": "ls"}'})
+                await send("content_block_stop", index=1)
+                stop = "tool_use"
+            elif text == "REFUSE":
+                await send("message_delta", delta={"stop_reason": "refusal", "stop_sequence": None, "stop_details": {"type": "refusal", "category": "cyber", "explanation": None}}, usage={"output_tokens": 1})
+                await send("message_stop")
+                return resp
             elif text == "DROP" and not self.dropped:
                 self.dropped = True
                 await send("content_block_start", index=0, content_block={"type": "text", "text": ""})
@@ -134,6 +150,15 @@ class Chats(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
         await self.server.close()
 
+    async def test_which_models_it_has(self):
+        """Without asking a model anything."""
+        found = {m["value"]: m for m in (await (await self.client.get("/models")).json())["models"]}
+        self.assertLessEqual({"default", "opus", "sonnet", "haiku"}, set(found))
+        for m in found.values():
+            self.assertRegex(m["resolvedModel"], r"^claude-[a-z]+-\d")
+        self.assertIn("high", found["opus"]["supportedEffortLevels"])
+        self.assertEqual(self.api.requests, [])
+
     async def ask(self, messages, tools=(SHELL,), system="THE PROMPT: folders are live.", wrong=None, sid="chat-1", what="chat", effort="high", model="claude-opus-5-6"):
         """Returns the reply as one message, or the error when there should be one."""
         self.api.requests.clear()
@@ -143,14 +168,15 @@ class Chats(unittest.IsolatedAsyncioTestCase):
         if "event-stream" not in r.headers["content-type"]:
             return await r.json()
         content, stop, problem, over = [], None, None, False
-        for line in (await r.text()).splitlines():
+        self.raw = await r.text()
+        for line in self.raw.splitlines():
             e = json.loads(line[6:]) if line.startswith("data: ") else {}
             if e.get("type") == "content_block_start":
                 content.append(dict(e["content_block"], json=""))
             elif e.get("type") == "content_block_delta":
                 for name, into in (("text", "text"), ("thinking", "thinking"), ("partial_json", "json"), ("signature", "signature")):
                     if name in e["delta"]:
-                        content[e["index"]][into] += e["delta"][name]
+                        content[e["index"]][into] = content[e["index"]].get(into, "") + e["delta"][name]
             elif e.get("type") == "message_delta":
                 stop = e["delta"]["stop_reason"]
             elif e.get("type") == "error":
@@ -206,11 +232,9 @@ class Chats(unittest.IsolatedAsyncioTestCase):
     async def test_compaction_only_by_header(self):
         a = await self.ask("Please summarize our conversation")
         history = [{"role": "user", "content": "Please summarize our conversation"}, {"role": "assistant", "content": a["content"]}, {"role": "user", "content": "SUMMARY NOW"}]
-        self.assertFalse(any("] SUMMARY" in open(p).read() for p in glob.glob(self.dir + "/logs/*.log")))
         b = await self.ask(history, what="summary")
         self.assertIn("SUMMARY NOW", b["content"][0]["text"])
         self.assertIn("You said: Please summarize", json.dumps(self.sent()["messages"]))
-        self.assertTrue(any("] SUMMARY" in open(p).read() for p in glob.glob(self.dir + "/logs/*.log")))
 
     # ---------------------------------------------------------------- errors
 
@@ -220,6 +244,32 @@ class Chats(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r["type"], "overloaded_error")
         r = await self.ask("hello")  # exactly the same request again
         self.assertIn("You said: hello", r["content"][0]["text"])
+
+    async def test_a_message_between_two_steps(self):
+        self.api.plan = ["UPDATE"]
+        r = await self.ask("Go")
+        self.assertEqual([b["type"] for b in r["content"]], ["thinking", "tool_use"])
+        found = re.findall(r'"signature": "(.+?)"', self.raw)
+        self.assertEqual((r["content"][0]["thinking"], [is_message(s) for s in found]), ("Found it.", [True]))
+
+    async def test_a_deleted_chat(self):
+        await self.ask("hello", sid="qubane-a")
+        await self.ask("hello", sid="qubane-b")
+        self.assertEqual((await (await self.client.get("/chats")).json())["chats"], ["qubane-a", "qubane-b"])
+        kept = {k[:-13]: v["cc_session"] for k, v in self.home.saved.items()}
+        used = (await (await self.client.post("/forget", json={"chats": ["qubane-a"]})).json())["used"]
+        self.assertEqual(set(used), {kept["qubane-b"]})
+        with open(self.dir + "/work/sessions.json") as f:
+            self.assertEqual([k[:-13] for k in json.load(f)], ["qubane-b"])
+        self.assertIn("You said: again", (await self.ask("again", sid="qubane-b"))["content"][0]["text"])
+
+    async def test_a_refusal(self):
+        """Claude Code says it in a text of its own, with hints for its own window. That isn't a reply."""
+        r = await self.ask("REFUSE", wrong="refusal")
+        self.assertIn("safeguards flagged this message", r["message"])
+        self.assertNotIn("content_block_start", self.raw)
+        r = await self.ask([{"role": "user", "content": "REFUSE"}, {"role": "assistant", "content": "[No reply.]"}, {"role": "user", "content": "hello"}])
+        self.assertIn("hello", r["content"][0]["text"])
 
     async def test_error_after_tool_results_can_be_retried(self):
         r = await self.ask("RUN ls")
@@ -269,7 +319,7 @@ class Chats(unittest.IsolatedAsyncioTestCase):
     # ---------------------------------------------------------------- found by the review
 
     def after(self, first, reply, *new):
-        """The app's history: a message, the reply to it, and what comes next."""
+        """The history from Qubane: a message, the reply to it, and what comes next."""
         return [{"role": "user", "content": first}, {"role": "assistant", "content": reply["content"]}, {"role": "user", "content": new[0] if isinstance(new[0], str) else list(new)}]
 
     def result(self, reply, content, n=0):
@@ -311,7 +361,7 @@ class Chats(unittest.IsolatedAsyncioTestCase):
         self.assertIn("answered anyway", late["content"][0]["text"])
 
     async def test_call_with_wrong_input_slowly(self):
-        for wait in (0.2, 3):  # the app answers before or after the model has gone on
+        for wait in (0.2, 3):  # Qubane answers before or after the model has gone on
             sid, self.api.delay = "slow-%s" % wait, 1
             r = await self.ask("BADCALL", sid=sid)
             self.assertEqual((len(r["content"]), r["stop_reason"]), (1, "tool_use"))
@@ -444,10 +494,10 @@ class Chats(unittest.IsolatedAsyncioTestCase):
                     await self.restart(how)
                     lost.cancel()
                     await asyncio.gather(lost, return_exceptions=True)
-                    if after == "retry":  # the app sends the same request again
+                    if after == "retry":  # Qubane sends the same request again
                         await self.ask(history, sid=sid)
                         self.assertEqual(self.whole(), self.steps)
-                    else:  # the app kept what it had, and the user goes on
+                    else:  # Qubane kept what it had, and the user goes on
                         r = await self.ask(history + [{"role": "assistant", "content": [{"type": "text", "text": "I was just"}]}, {"role": "user", "content": "please go on"}], sid=sid)
                         self.assertEqual(self.whole()[:7], self.steps)
                         self.assertEqual(self.whole()[-1][2], "please go on")
@@ -480,7 +530,6 @@ class Chats(unittest.IsolatedAsyncioTestCase):
                 r = await self.ask(history, sid=what)
                 self.assertIn("connection to this conversation was restarted", self.everything_sent())
                 self.assertIn("out3", self.everything_sent())
-                self.assertIn("reason: ", "".join(open(p).read() for p in glob.glob(self.dir + "/logs/*.log")))
 
     async def test_retry_with_other_tools(self):
         self.api.fail = [529]
@@ -503,29 +552,6 @@ class Chats(unittest.IsolatedAsyncioTestCase):
         self.assertIn("enough", b["content"][0]["text"])
         await asyncio.wait_for(task, 1)  # the older reply ends too
 
-    async def test_stopped_text_is_in_the_log(self):
-        task = asyncio.create_task(self.ask("SLOW"))
-        await asyncio.sleep(3)
-        await self.stop()
-        await task
-        text = "".join(open(p).read() for p in glob.glob(self.dir + "/logs/*.log"))
-        self.assertLess(text.index("slow slow"), text.index("STOPPED"))
-
-    async def test_app_ends_the_turn_with_a_result(self):
-        """For a tool that means "I'm done": the model isn't asked again, and the next message is a normal new one."""
-        r = await self.ask("RUN finish")
-        history = self.after("RUN finish", r, dict(self.result(r, "Your turn has ended."), end_turn=True))
-        b = await self.ask(history)
-        self.assertEqual((b["content"], b["stop_reason"], self.api.requests), ([], "end_turn", []))
-        history += [{"role": "assistant", "content": "(no reply)"}, {"role": "user", "content": "next"}]
-        c = await self.ask(history)
-        self.assertEqual(c["content"][0]["text"], "You said: RESULT Your turn has ended.\nnext")
-        self.assertNotIn("while you were working", self.everything_sent())
-        history += [{"role": "assistant", "content": c["content"]}, {"role": "user", "content": "RUN ls"}]
-        r = await self.ask(history)  # only that one turn was ended
-        d = await self.ask(history + [{"role": "assistant", "content": r["content"]}, {"role": "user", "content": [self.result(r, "file.txt")]}])
-        self.assertIn("file.txt", d["content"][0]["text"])
-
     async def test_going_back_with_another_picture(self):
         """The app takes a message back and sends it with the same words and another picture. The old one has to go."""
         other = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
@@ -538,16 +564,6 @@ class Chats(unittest.IsolatedAsyncioTestCase):
         self.assertIn(PIXEL[60:90], self.everything_sent())
         await self.ask(start + [look(other)])
         self.assertTrue(other[60:90] in self.everything_sent() and PIXEL[60:90] not in self.everything_sent())
-
-    async def test_slow_tools_are_waited_for(self):
-        """Newer Claude Code versions go on without a tool after 2 minutes, unless this is 0. Waiting that long here would
-        be slow, so this only looks whether the setting is there."""
-        self.assertEqual(self.home.env["CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS"], "0")
-
-    async def test_ending_the_turn_with_a_message_of_yours(self):
-        r = await self.ask("RUN finish")
-        b = await self.ask(self.after("RUN finish", r, dict(self.result(r, "DONE"), end_turn=True), {"type": "text", "text": "wait, one more"}))
-        self.assertIn("DONE", b["content"][0]["text"])
 
     # ---------------------------------------------------------------- restarts, logs, effort
 
@@ -569,15 +585,10 @@ class Chats(unittest.IsolatedAsyncioTestCase):
                         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": r["content"][0]["id"], "content": "FOLDER APPROVED"}, {"type": "text", "text": "and hurry"}]}])
         self.assertIn("FOLDER APPROVED", json.dumps(self.sent()["messages"]))
 
-    async def test_subagents_with_the_same_first_message(self):
-        a, b = await asyncio.gather(self.ask("same", sid="chat-1"), self.ask("same", sid="chat-1-sub-1"))
-        self.assertEqual(len(self.home.sessions), 2)
-
-    async def test_logs_and_transcripts_are_kept(self):
+    async def test_transcripts_are_kept(self):
         await self.ask("remember me")
         await self.home.reap_once(float("inf"))
         self.assertEqual(self.home.sessions, {})
-        self.assertTrue(any("remember me" in open(p).read() for p in glob.glob(self.dir + "/logs/*.log")))
         old = glob.glob(self.dir + "/claude/projects/*/*.jsonl")
         self.assertTrue(old)
         os.utime(old[0], (1e9, 1e9))  # as if from long ago

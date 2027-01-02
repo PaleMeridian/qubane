@@ -162,6 +162,8 @@ class Grok(SignedIn):
             return ModelError("invalid_request_error", "xAI no longer accepts this version of Qubane. Update Qubane.")
         if "bad-credentials" in text + code or status == 401:
             return ModelError("authentication_error", self.again)
+        if "usage guidelines" in text:  # a 403 as well, but about what was asked, not about the plan
+            return ModelError("refusal", text)
         if (status == 403 or "permission" in code) and re.search(r"permission|not (allowed|authorized|entitled)|access|\btier\b|\bplan\b", text + " " + code, re.I):
             return ModelError("permission_error", NOT_COVERED)
         return super().wrong(error, status, after)

@@ -1,8 +1,8 @@
-<h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/logo-white.svg"><img src="qubane/web/logo.svg" width="340" alt="Qubane"></picture></h1>
+<h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.png"><img src="docs/logo.png" width="374" alt="Qubane"></picture></h1>
 
 **A privacy-focused sandboxed agentic harness that gives each chat its own docker container and only shares the folders you explicitly allow.**
 
-![A chat in Qubane, with one shared folder and changes that wait for review](docs/screenshot.png)
+![A chat in Qubane, with one shared folder and changes that wait for review](docs/screenshot.webp)
 
 ## Start in one minute
 
@@ -10,8 +10,8 @@ On Windows 10 or 11, in PowerShell:
 
     irm https://github.com/PaleMeridian/qubane/releases/latest/download/install.ps1 | iex
 
-The page opens in your browser. Sign in with your Claude, ChatGPT, Grok or Google account, or add an Anthropic or OpenAI API key.
-The rest (about 600 MB) downloads while you do that, and the browser for Claude (1.4 GB) only when a chat first uses it.
+The page opens in your browser. Sign in with your ChatGPT, Claude, Google or Grok account, or add an OpenAI or Anthropic API key.
+The rest (about 600 MB) downloads while you do that, and the browser for the model (1.4 GB) only when a chat first uses it.
 
 You need 10 GB of free space and an Intel or AMD processor. If WSL isn't on yet, Windows asks for your permission and restarts once.
 Run the same command again to update. To remove Qubane, use "Installed apps" in Windows Settings.
@@ -41,7 +41,7 @@ It doesn't run on macOS yet.
 - **Persistent mode** for long work: the chat goes on until the task is done, waits when your plan is used up, and goes on after a restart.
 - **A spending limit** for API keys, if you want one.
 - **Notifications,** if you want them, when a chat is done or needs you while you do something else.
-- **Claude, ChatGPT, Grok and Gemini side by side,** and any service that works like the Anthropic or OpenAI API, such as Ollama or LM Studio on your PC. Each chat can change models at any time.
+- **ChatGPT, Claude, Gemini and Grok side by side,** and any service that works like the OpenAI or Anthropic API, such as Ollama or LM Studio on your PC. Each chat can change models at any time.
 
 ## Architecture
 
@@ -65,7 +65,7 @@ A shared folder is mounted into that one container. With review, it's mounted re
 ## What it protects, and what not
 
 - A chat can't reach folders you didn't share, other chats, Windows, or your home network. The system enforces this, not the prompt. `qubane check` tests it on your PC.
-- Your messages, and what the model reads, go to the company whose model you chose, also for subagents and web pages if you chose other models there. Web searches go to Exa. Containers look up addresses at 1.1.1.1 and 8.8.8.8.
+- Your messages, and what the model reads, go to the company whose model you chose. Chat titles, web pages and subagents use the same model, unless you choose others for them. Web searches go to Exa. Containers look up addresses at 1.1.1.1 and 8.8.8.8.
 - Sharing your whole home folder, or a drive, shares everything in it, also what Qubane keeps there.
 - Chats can use the internet, so whatever a chat can read, it could also send out. There is a "No internet" switch for each chat.
 - With direct write, the model could change a script or git hook that you run later. Use review for projects.
@@ -87,7 +87,8 @@ A shared folder is mounted into that one container. With review, it's mounted re
 
 Pushing a tag such as `v1.0.0` makes GitHub build and publish them.
 
-Tests: `python3 -m unittest discover tests`. It takes a few minutes and needs no Docker. With `QUBANE_TESTS=1`, on a PC with Qubane installed, those with real containers run too.
+Tests: `python3 -m unittest discover tests`. It takes a few minutes and needs no Docker. Those of the page itself run when Playwright for Python and Chrome are there. With `QUBANE_TESTS=1`, on a PC with Qubane installed, those with real containers run too.
+`python3 tests/world.py` starts a Qubane of its own with stand-ins for all the services, to try things without an account.
 
 ## License
 

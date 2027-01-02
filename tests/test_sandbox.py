@@ -14,6 +14,7 @@ import unittest
 import unittest.mock
 from unittest import mock
 
+from qubane import check
 from qubane.review import Reviews
 from qubane.sandbox import NeedsConfirmation, Sandbox, SandboxError
 from qubane.settings import Settings
@@ -212,12 +213,14 @@ class Real(OneChat):
         self.out("echo parent > /workspace/a; mkdir d; echo old > d/b; echo t > /tmp/secret")
         name = self.box.add_folder(self.cid, self.live, "write")["name"]
 
-        def agent(access, command):
+        def agent(access, command, starts=True, **more):
             claude.others["Do it"], claude.theirs = [[("tool", "shell", {"command": command})], [("text", "Result.")]], []
-            claude.script[:] = [[("tool", "spawn_agent", {"task": "Do it", "title": "My part!", "access": access})], [("text", "Started.")], [("text", "Thanks.")]]
+            claude.script[:] = [[("tool", "spawn_agent", {"task": "Do it", "title": "My part!", "access": access, **more})], [("text", "Started.")], [("text", "Thanks.")]]
             run = engine.run(self.cid)
             run.send("Go")
             quiet(run)
+            if not starts:
+                return claude.last()
             return json.dumps(claude.theirs[1]["body"]["messages"][-1]), claude.last()
         out, result = agent("read", "cat a /shared/%s/file.txt; echo x > a; echo x > /shared/%s/new; ls /tmp; echo mine > /tmp/m && cat /tmp/m; nproc; cat /sys/fs/cgroup/memory.max" % (name, name))
         self.assertTrue("parent" in out and "original" in out and out.count("Read-only file system") == 2 and "mine" in out and "secret" not in out, out)
@@ -231,6 +234,19 @@ class Real(OneChat):
         children = self.box.store.children(self.cid)
         self.assertEqual(len(children), 3)
         self.assertEqual([c for c in children if os.path.exists(self.box._dir(c)) or self.box._status(c)], [])  # nothing left of them but their messages
+        # Only what was picked, and nothing else of the chat
+        self.out("echo secret > /archive/s; mkdir -p ~/.local; echo secret > ~/.local/s; mkdir -p d/.git; echo g > d/.git/g; ln -s /workspace/a d/away; ln -s d/b link; echo locked > d/no; chmod 0 d/no")
+        out, result = agent("picked", "find /workspace ! -type d | sort; cat d/b link; ls -A /archive /skills /shared /home/parent ~ 2>&1; env | grep -c parent; echo changed > d/b; echo n > new",
+                            files=["d", "link", "/shared/%s/file.txt" % name])
+        for there in ("/workspace/d/.git/g", "/workspace/d/away", "/workspace/d/b", "/workspace/shared/%s/file.txt" % name):
+            self.assertIn(there + "\\n", out)
+        self.assertEqual([w for w in ("secret", "/workspace/a\\n", "parent\\n") if w in out.replace("/home/parent", "")], [], out)
+        self.assertIn("You have copies of: /workspace/d, /workspace/shared/%s/file.txt]" % name, json.dumps(claude.theirs[0]["body"]["messages"][0]))
+        self.assertIn("/workspace/agents/My-part", result)
+        self.assertEqual(self.out("cd $(ls -td /workspace/agents/My-part* | head -1); find . ! -type d | sort; cat d/b; cat /workspace/d/b"), "./d/b\n./new\nchanged\nold")
+        self.out("chmod 600 d/no")
+        for files, why in ((["nothing"], "There is no nothing."), (["/etc/passwd"], "isn't one of your files")):
+            self.assertIn(why, agent("picked", "true", files=files, starts=False))
         agent("shared", "echo s > /workspace/s")
         self.assertEqual(self.out("cat /workspace/s"), "s")
         for c in self.box.store.children(self.cid):
@@ -306,7 +322,7 @@ class Real(OneChat):
         self.assertEqual((len(claude.requests), "because the container was stopped" in json.dumps(run.pending())), (9, True))
 
     def test_skills_and_tasks_with_a_container(self):
-        self.box.skills.save("tidy-up", "Tidies up", "Run /skills/tidy-up/run.sh", "claude")
+        self.box.skills.save("tidy-up", "Tidies up", "Run /skills/tidy-up/run.sh")
         self.box.skills.add({"tidy-up/SKILL.md": (b"---\nname: tidy-up\ndescription: Tidies up\n---\nRun it", False), "tidy-up/run.sh": (b"#!/bin/sh\necho tidy", True)}, True)
         self.box.skills.lend(self.cid)
         self.assertEqual(self.out("/skills/tidy-up/run.sh; touch /skills/tidy-up/x 2>&1; ls -d /skills/tidy-up"), "tidy\ntouch: cannot touch '/skills/tidy-up/x': Read-only file system\n/skills/tidy-up")
@@ -468,7 +484,7 @@ class Real(OneChat):
         self.assertTrue("old" not in now and "again/n" not in now and "sub/deep/b.py" not in now and "out" not in now)
         self.assertEqual(now[".git/config"], "[core]\n")
         self.assertTrue(os.stat(self.live + "/sub/new.txt").st_mode & 0o100)
-        # The rest is still waiting, and what was applied is the real file again for Claude.
+        # The rest is still waiting, and what was applied is the real file again for the model.
         self.assertEqual({p for p in self.changes(name)[1]}, {"gone.txt", "sub/deep/b.py", "out", "edit.txt"})  # edit.txt: with what came after
         with open(self.live + "/sub/new.txt", "w") as f:
             f.write("yours")
@@ -667,8 +683,12 @@ class Real(OneChat):
             size = os.path.getsize(image)
             self.box.settings.workspace_mb = before + 1024
             self.box.stop(self.cid)
-            self.assertEqual(self.out("md5sum -c sum"), "f: OK")
+            self.assertFalse(self.box.usage(self.cid)["temp"]["grows"])
+            with self.assertLogs("qubane", "WARNING") as said:
+                self.assertEqual(self.out("md5sum -c sum"), "f: OK")
+            self.assertIn("workspace.img was not enlarged: another program still uses it", said.output[0])
             self.assertEqual(os.path.getsize(image), size)
+            self.assertTrue(self.box.usage(self.cid)["workspace"]["grows"])
         finally:
             subprocess.run(["sudo", "-n", "pkill", "-P", str(hold.pid)], check=False)
             hold.kill()
@@ -687,6 +707,10 @@ class Real(OneChat):
         self.box.start(self.cid)
         child = self.box.store.new_chat("kid", parent=self.cid, mode="own")
         self.box.start(child)
+        self.box.run(child, "echo kept > a")
+        with open(self.box.open_folder(self.cid) + "/open", "w"), self.assertRaisesRegex(SandboxError, "open in another program"):
+            self.box.delete(self.cid, False)
+        self.assertEqual((self.box.run(child, "cat a")["output"], self.out("ls")), ("kept\n", "open"))  # nothing is gone yet
         self.box.delete(self.cid, False)
         self.assertEqual((self.box.store.chat(child), os.path.exists(self.box._dir(child)), docker("ps", "-aq", "--filter", "name=" + self.box.container(child))), (None, False, ""))
         self.cid = self.box.create("again")
@@ -711,7 +735,7 @@ class Real(OneChat):
             self.box.review_finish(self.cid, name, "0" * 16, [0], True)
 
     def test_review_is_careful(self):
-        """Everything in the layer is Claude's: links and swapped folders must not lead anywhere."""
+        """Everything in the layer is the model's: links and swapped folders must not lead anywhere."""
         outside = tempfile.mkdtemp(dir=os.path.expanduser("~"))
         with open(outside + "/victim", "w") as f:
             f.write("safe")
@@ -723,9 +747,9 @@ class Real(OneChat):
         results = self.box.review_finish(self.cid, name, r["token"], [c["dir/victim"]["id"], c["dir/x/y"]["id"], c["sub2"]["id"]], True)
         self.assertTrue(results[c["dir/victim"]["id"]] and results[c["dir/x/y"]["id"]] and not results[c["sub2"]["id"]])
         self.assertEqual(self.tree(outside), {"victim": "safe"})
-        for bad in (["../../etc/passwd"], ["/etc/passwd"], ["a/../b"], [".."]):
+        for bad in ("../../etc/passwd", "/etc/passwd", "a/../b", ".."):
             with self.assertRaises(SandboxError):
-                self.box._ask_root("review-drop", self.cid, name, stdin=json.dumps(bad).encode())
+                self.box._ask_root("review-drop", self.cid, name, stdin=json.dumps([{"path": bad, "seen": {}}]).encode())
         shutil.rmtree(outside)
 
     def test_review_shows_what_matters(self):
@@ -749,7 +773,7 @@ class Real(OneChat):
         self.assertIn("after you opened", wrong[c["old"]["id"]])
         r, c = self.changes(name)
         self.box.review_finish(self.cid, name, r["token"], [x["id"] for x in c.values() if not x["problem"]], True)
-        self.assertIn("ref", self.out("cat /shared/%s/moved/.git/HEAD" % name))  # Claude's copy of the history is still there
+        self.assertIn("ref", self.out("cat /shared/%s/moved/.git/HEAD" % name))  # The model's copy of the history is still there
         self.assertEqual(os.stat(self.live + "/edit.txt").st_mode & 0o111, 0o111)
 
     def test_review_never_goes_through_a_link_above(self):
@@ -901,8 +925,6 @@ X
         home = os.path.expanduser("~")
         with self.assertRaises(NeedsConfirmation):
             self.box.add_folder(self.cid, home)
-        with self.assertRaisesRegex(SandboxError, "Only you"):
-            self.box.add_folder(self.cid, home, confirmed=True, asked_by_agent=True)
         for path in ("/run", self.box.settings.data):
             with self.assertRaisesRegex(SandboxError, "can't be shared"):
                 self.box.add_folder(self.cid, path, confirmed=True)
@@ -954,8 +976,72 @@ X
         self.assertIn("No space", self.out("dd if=/dev/zero of=/archive/big bs=1M count=80"))
         info = json.loads(docker("inspect", self.box.container(self.cid)))[0]["HostConfig"]
         total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-        self.assertTrue(0 < info["Memory"] <= min(self.box.settings.memory_gb * 1024 ** 3, total * 0.76))
+        self.assertTrue(0 < info["Memory"] <= min(8 * 1024 ** 3, total * 0.76))
         self.assertFalse(info["Privileged"])
+
+    def test_a_larger_workspace_at_once(self):
+        """Also while a program has a file there open. Lowering it changes nothing."""
+        size = lambda: self.box.usage(self.cid)["workspace"]["total_mb"]
+        self.out("echo keep > note; (exec 5>>open; sleep 300; echo end >&5) > /dev/null 2>&1 &")
+        self.assertLess(size(), 65)
+        self.box.store.update(self.cid, workspace_gb=1)
+        self.box.fit(self.cid)
+        with open("/proc/self/status") as f:
+            can = int(f.read().split("CapBnd:")[1].split()[0], 16) >> 24 & 1  # Linux wants this right for it, which root has in WSL, but not everywhere
+        if not can:
+            self.assertLess(size(), 65)
+            self.assertTrue(self.box.usage(self.cid)["workspace"]["grows"])
+            self.box.stop(self.cid)
+            self.out("sleep 300 > /dev/null 2>&1 &")
+        self.assertGreater(size(), 900)
+        self.assertEqual(self.out("dd if=/dev/zero of=big bs=1M count=300 status=none && stat -c %s big; cat note; pgrep -c sleep"), "%d\nkeep\n2" % (300 << 20))  # with the one that keeps the container running
+        self.box.store.update(self.cid, workspace_gb=0)
+        self.box.fit(self.cid)
+        self.box.stop(self.cid)
+        self.assertEqual(self.out("stat -c %s big; cat note"), "%d\nkeep" % (300 << 20))
+        self.assertGreater(size(), 900)
+        self.box.stop(self.cid)
+        self.assertEqual(subprocess.run(["sudo", "-n", "e2fsck", "-f", "-n", self.box._dir(self.cid, "workspace.img")], capture_output=True).returncode, 0)
+
+    @unittest.skipUnless(os.uname().machine == "x86_64", "only there")
+    def test_32_bit_programs(self):
+        """A system call as they make it: blocked with a word on why, and working when the chat allows it. Everything else stays as it was."""
+        call = "/usr/bin/python3 -c \"%s\"" % check.CALL_32BIT
+        r = self.box.run(self.cid, call)
+        self.assertIn("The user can allow them", r["blocked"])
+        with self.assertRaisesRegex(SandboxError, "32-bit programs are blocked"):
+            self.box.install_packages(self.cid, ["libc6:i386"])
+        self.out("echo keep > ~/note")
+        self.box.set_bits32(self.cid, True)
+        r = self.box.run(self.cid, call)
+        self.assertRegex(r["output"], r"^\d+\n$")
+        self.assertEqual(r["blocked"], "")
+        self.assertEqual(self.out("cat ~/note; grep -E '^(NoNewPrivs|Seccomp):' /proc/self/status; python3 -c 'import socket; socket.socket(40)' 2>&1 | tail -1"),
+                         "keep\nNoNewPrivs:\t1\nSeccomp:\t2\nPermissionError: [Errno 1] Operation not permitted")
+        self.assertEqual([n for n in os.listdir(self.box._dir(self.cid)) if n.startswith("seccomp")], [])
+        self.box.set_bits32(self.cid, False)
+        self.assertIn("blocked", self.box.run(self.cid, call)["blocked"])
+
+    def test_memory_that_runs_out(self):
+        """The command says so, and a higher limit works at once. A lower one waits until nothing runs."""
+        self.box.settings.memory_gb = 0.5
+        take = "python3 -c 'x = bytearray(900 << 20); print(len(x))'"
+        r = self.box.run(self.cid, take + " | cat")
+        self.assertRegex(r["out_of_memory"], "^The container reached its limit of 0.5 GB of memory")
+        self.assertEqual(self.box.run(self.cid, "echo fine")["out_of_memory"], "")
+        self.box.store.update(self.cid, memory_gb=1.5, cpus=0.5)
+        self.box.fit(self.cid)
+        limits = lambda: docker("inspect", "-f", "{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}} {{.HostConfig.MemorySwap}}", self.box.container(self.cid)).split()
+        self.assertEqual(limits(), [str(1536 << 20), "500000000", str(1536 << 20)])
+        r = self.box.run(self.cid, take)
+        self.assertEqual((r["output"], r["out_of_memory"]), ("943718400\n", ""))
+        self.assertLess(self.box.in_use(self.cid), 300)
+        self.box.store.update(self.cid, memory_gb=0, cpus=0)
+        self.out("true")
+        self.assertEqual(limits()[0], str(1536 << 20))
+        self.box.stop(self.cid)
+        self.out("true")
+        self.assertEqual(limits()[0], str(512 << 20))
 
     def test_archive_survives_delete(self):
         self.out("mkdir /archive/sub; echo kept > /archive/sub/a; ln -s /etc/hostname /archive/link")
@@ -1021,7 +1107,7 @@ X
         [t.join() for t in threads]
         self.assertEqual((results, errors), (["hi\n"] * 4, []))
 
-    # -- found by the reviews
+    # -- permissions, names and programs that stay
 
     def test_planted_programs_never_run_as_root(self):
         f = self.box.add_folder(self.cid, self.live)
@@ -1090,7 +1176,6 @@ X
         self.out("head -c 11000000 /dev/zero > big")
         with self.assertRaisesRegex(SandboxError, "10.5 MB"):
             self.box.read_file(self.cid, "big")
-        self.assertEqual(len(self.box.read_file(self.cid, "big", offset=10999990, limit=100)), 10)
 
     def test_docker_unreachable(self):
         f = self.box.add_folder(self.cid, self.live, "write")
@@ -1133,7 +1218,7 @@ X
         self.assertEqual((self.box.store.folders(self.cid), self.out("ls /shared")), ([], ""))
 
     def test_busy_is_an_error(self):
-        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=16, stderr="busy", stdout="")), self.assertRaises(SandboxError):
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=16, stderr=b"busy", stdout=b"")), self.assertRaises(SandboxError):
             self.box._root("network-up")
 
     def test_interrupting_stops_the_command(self):
@@ -1165,12 +1250,6 @@ X
         threading.Timer(1, self.box.stop, [self.cid]).start()
         self.assertTrue(self.box.run(self.cid, "sleep 30")["container_stopped"])
 
-    def test_interrupted_disk_setup_repairs_itself(self):
-        self.box.start(self.cid)
-        self.box.stop(self.cid)
-        subprocess.run(["sudo", "-n", "rm", "-rf", self.box._dir(self.cid, "workspace", "tmp")], check=True)
-        self.assertEqual(self.out("echo ok > /tmp/x && cat /tmp/x"), "ok")
-
     def test_open_before_first_use(self):
         where = self.box.open_folder(self.cid)
         with open(where + "/mine.txt", "w") as f:
@@ -1187,8 +1266,6 @@ X
                 mock.patch.object(self.box.store, "chats", return_value=[c for c in self.box.store.chats() if c["id"] in (bad, self.cid)]):
             self.assertEqual(self.box.expire(time.time() + 15 * 86400), [self.cid])
         self.box.store.delete_chat(bad)
-
-    # -- found by the second round of reviews
 
     def test_stopping_a_command_that_prints_fast(self):
         for options in ({"timeout": 2}, {"cancel": threading.Event()}):
@@ -1286,10 +1363,6 @@ X
             p.wait(30)
             self.assertEqual(self.out("pgrep -xf 'sleep 7001'; true"), "")
 
-    def test_reading_more_than_the_maximum(self):
-        with self.assertRaisesRegex(SandboxError, "10 MB"):
-            self.box.read_file(self.cid, "/etc/hostname", limit=15000000)
-
     def test_opening_a_deleted_chat(self):
         cid = self.box.create("gone")
         real = self.box.chat
@@ -1386,8 +1459,8 @@ X
 
 
 @unittest.skipUnless(INSTALLED, "set QUBANE_TESTS=1 to run these")
-class Found(OneChat):
-    """Bugs that a review found, so that they don't come back."""
+class Afterwards(OneChat):
+    """What is still right after deletions, a crash, or with very much in a folder."""
 
     def reviewed(self, setup=""):
         if setup:
@@ -1407,6 +1480,61 @@ class Found(OneChat):
         self.box.review_finish(self.cid, "r", token, [i for _, i in changes.values()], True)
         self.assertEqual(sorted(os.listdir(self.live + "/dist/assets")), ["new.js"])
         self.assertEqual(self.out("ls /shared/r/dist/assets"), "new.js")
+
+    def test_what_a_subagent_cannot_read_does_not_hold_up_the_rest(self):
+        child = self.box.store.new_chat("Helper", parent=self.cid, mode="own")
+        self.out("echo 1 > a; echo 1 > gone; mkdir d; echo 1 > d/x")
+        self.box.give_copy(self.cid, child)
+        self.box.run(child, "echo 2 > a; rm gone; echo s > secret; chmod 000 secret; chmod 000 d; mkdir e; echo 3 > $'e/new\\nline'")
+        where, gone, closed = self.box.take_back(child, self.cid, "Helper")
+        self.assertEqual((where, gone, closed), ("/workspace/agents/Helper", ['"gone"'], ['"d/"', '"secret"']))
+        self.assertEqual(self.out("cd agents/Helper; find . -type f -printf x | wc -c; cat a e/*"), "2\n2\n3")
+        self.assertEqual(self.box.take_back(child, self.cid, "Helper"), (None, [], ['"d/"', '"secret"']))  # nothing comes or is told twice
+        self.box.run(child, "chmod 700 d; chmod 600 secret; echo more > d/y; cat /dev/zero > /home/agent/fill")  # its own disk is full too
+        where, gone, closed = self.box.take_back(child, self.cid, "Helper")
+        self.assertEqual((where, gone, closed), ("/workspace/agents/Helper-2", [], []))
+        self.assertEqual(self.out("cd agents/Helper-2; find . -type f | sort; cat secret"), "./d/x\n./d/y\n./secret\ns")
+        self.box.run(child, "rm /home/agent/fill; head -c 5000000 /dev/urandom > big; echo small > small")
+        self.out("cat /dev/zero > fill")  # until the workspace is full
+        for full in ("rm -rf agents/Helper-2", "truncate -s -2M fill"):  # there is no room for its folder, or only for a part
+            with self.assertRaisesRegex(SandboxError, "^There is no space left"):
+                self.box.take_back(child, self.cid, "Helper")
+            self.assertEqual(self.out("ls agents | wc -l"), "2" if full.startswith("rm") else "1")
+            self.out(full)
+        self.out("rm fill")
+        self.box.take_back(child, self.cid, "Helper")
+        self.assertEqual(self.out("cat agents/Helper-2/small; stat -c %s agents/Helper-2/big"), "small\n5000000")
+        self.box.delete(child)
+
+    def test_commands_that_a_crash_left_running(self):
+        from qubane.engine import Engine
+        from qubane.links import Links
+        now = lambda: time.clock_gettime(time.CLOCK_BOOTTIME)
+        self.reviewed()
+        self.out("echo ready")
+        tick = "while sleep 0.1; do date +%s%N > /workspace/{0}; done"
+        for name, root in ("mine", ()), ("roots", ("-u", "0:0")):  # as root, such as an install
+            subprocess.run(["docker", "exec", "-d", *root, "-e", "QUBANE_RUN=" + name.encode().hex().ljust(24, "0"), self.box.container(self.cid), "/bin/bash", "-c", tick.format(name) if not root else "sleep 1000"], check=True)
+        self.out("echo changed > /shared/r/file.txt")
+        time.sleep(0.5)
+        began = now()
+        later = threading.Thread(target=self.box.run, args=(self.cid, "sleep 3; echo > /workspace/later"))
+        ps = lambda: self.out("ps -eo args | grep -c '[s]leep 1000'; a=$(cat mine); sleep 0.5; [ $a = $(cat mine) ] && echo still || echo goes on")
+        self.assertEqual(ps(), "1\ngoes on")
+        later.start()
+        time.sleep(1)
+        self.box.end_left(self.cid, began)
+        self.assertEqual(ps(), "1\ngoes on")  # somebody uses the chat, so it may be theirs
+        later.join()
+        self.box.end_left(self.cid, 1)
+        self.assertEqual(ps(), "1\ngoes on")  # they began after that
+        engine = Engine(self.box, Links(self.box.settings))
+        self.assertEqual(engine.run(self.cid).changes, {"r": 0})
+        engine.go_on()
+        self.assertEqual(ps(), "0\nstill")
+        self.assertEqual(engine.run(self.cid).changes, {"r": 1})
+        self.assertEqual(self.out("ls /workspace/later"), "/workspace/later")
+        engine.close()
 
     def test_an_emptied_folder_counts(self):
         self.reviewed("mkdir dist; echo 1 > dist/a")

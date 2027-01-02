@@ -16,7 +16,7 @@ COPY --from=node /usr/local/include/node /usr/local/include/node
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 
-# The same user number as yours in WSL, so files Claude writes in shared folders belong to you.
+# The same user number as yours in WSL, so files the model writes in shared folders belong to you.
 ARG AGENT_UID=1000
 ARG AGENT_GID=1000
 RUN groupadd -o -g ${AGENT_GID} agent \

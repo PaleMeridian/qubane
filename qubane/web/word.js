@@ -13,6 +13,7 @@ export async function wordView({ changed }) {
     const d = e.data;
     if (d.ready) begun();
     else if (d.event === "changed") { dirty = true; changed(); }
+    else if (d.event === "focus") dispatchEvent(new Event("focus")); // the window has it again, but only the frame hears of that
     else if (d.event === "open") { if (/^https?:\/\//i.test(d.href)) open(d.href, "_blank", "noopener,noreferrer"); }
     else { const job = jobs.get(d.id); jobs.delete(d.id); d.error ? job?.fail(new Error(d.error)) : job?.done(d.result); }
   };
@@ -23,7 +24,7 @@ export async function wordView({ changed }) {
   };
   const load = async (bytes, again) => { new Zip(bytes); await ask("open", { data: bytes.slice().buffer, again }); dirty = false; }; // Zip says so when it's too large or has a password
   return {
-    node: el("div", { class: "page" }, frame), load, dirty: () => dirty, plain: true,
+    node: el("div", { class: "page" }, frame), load, dirty: () => dirty,
     setEdit: (on) => { ask("edit", { on }).catch(() => {}); if (on) frame.focus(); },
     async collect() {
       dirty = false;
@@ -34,7 +35,7 @@ export async function wordView({ changed }) {
       const { base, mine, theirs } = await ask("compare", { data: bytes.slice().buffer }), { parts, clash } = picks(base, mine, theirs);
       await ask("rebase", { parts });
       dirty = true;
-      return clash ? "You and Claude changed the same part. Yours is kept." : null;
+      return clash ? "You and the model changed the same part. Yours is kept." : null;
     },
     onclose: () => { removeEventListener("message", hear); for (const j of jobs.values()) j.fail(new Error("Closed.")); },
   };

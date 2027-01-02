@@ -1,5 +1,6 @@
 """MCP servers, online and as programs, in both versions of the protocol."""
 
+import base64
 import json
 import os
 import sys
@@ -8,6 +9,7 @@ import unittest
 from unittest import mock
 import unittest.mock
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from qubane import mcp
@@ -55,6 +57,11 @@ class Speaking(unittest.TestCase):
             if old:  # the server was started again and knows nothing of the session
                 fake.sessions.clear()
                 self.assertEqual(c.call(tools[0], {"a": 1, "b": 1})["content"][0]["text"], "The sum is 2")
+
+    def test_an_answer_that_ends_before_the_result(self):
+        c = self.reply(b"id: e1\nretry: 500\ndata: \n\n", kind="text/event-stream")
+        with self.assertRaisesRegex(mcp.Wrong, "ended before the result.*may have been carried out"):
+            c.call({"name": "add", "input": {}}, {})
 
     def test_what_is_not_a_server(self):
         fake = Fake("moved")
@@ -264,6 +271,15 @@ class InChats(WithServers):
             self.looked(sid)
         self.assertEqual(self.servers.shown()[0]["problem"], "It said: bad [key]")
 
+    def test_a_picture_that_is_too_large(self):
+        """It would make every later message fail."""
+        self.servers.use(self.cid, self.online(), True)
+        long = base64.b64encode(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + (1200).to_bytes(4, "big") + (9000).to_bytes(4, "big")).decode()
+        with mock.patch.object(fake_mcp, "answer", lambda m, sent: {"result": {"content": [{"type": "text", "text": "The page"}, {"type": "image", "data": long, "mimeType": "image/png"}]}}):
+            self.say("Go", [self.use(tool="add", arguments={"a": 1, "b": 1})], [])
+        self.assertIn("The page\\n[It also gave a picture of 1200 x 9000 pixels, which is too large", self.claude.last())
+        self.assertNotIn(long, self.claude.last())
+
     def test_a_program_that_says_its_key_when_it_fails(self):
         self.servers.trial = lambda s: (["sh", "-c", s["address"]], lambda: None)
         sid = self.servers.save({"name": "Desk", "kind": "local", "address": 'echo "bad key: $MY_KEY" >&2; exit 1', "secrets": {"MY_KEY": "very-secret-key"}})
@@ -338,6 +354,97 @@ class InChats(WithServers):
             with self.assertRaises(SandboxError, msg=given):
                 self.servers.save(given)
 
+    def test_a_header_that_is_no_secret(self):
+        sid = self.online(secrets={"X-MCP-Tools": "message"})  # a word that is also in the tool "send"
+        tool = lambda: next(t for t in self.servers.get(sid)["tools"] if t["name"] == "send")
+        self.assertEqual(tool()["about"], "Sends a message.")
+        self.servers.save({"secrets": {"X-Key": "message"}}, sid)
+        self.looked(sid)
+        self.assertEqual(tool()["about"], "Sends a [key].")
+        self.servers.save({"secrets": {"X-Key": "properties"}}, sid)  # even a secret doesn't change how a tool is used
+        self.looked(sid)
+        self.assertIn("text", tool()["input"]["properties"])
+
+    def test_tools_that_an_earlier_version_saved(self):
+        """It also hid ordinary words in names and inputs. Those tools are asked for anew, once, and what you chose for them stays."""
+        sid = self.online(secrets={"X-MCP-Tools": "number", "X-Mode": "readonly"})
+        input = {"type": "object", "properties": {"a": {"type": "[key]"}}}
+        old = [{"name": n, "about": "x", "input": input, "reads": n != "[key]_add"} for n in ("[key]_add", "[key]_list", "[key]_off", "plain")]
+        new = [{"name": n, "description": "x", "inputSchema": {"type": "object", "properties": {"[key]": {"type": "number"}}}, "annotations": {"readOnlyHint": True}} for n in ("number_add", "number_list", "number_off", "plain", "fresh")]
+        before = lambda: self.box.store.set_server(sid, tools=old, rules={"[key]_off": "off", "plain": "ask"}, problem="")
+        rules = lambda: {t["name"]: t["rule"] for t in self.servers.shown()[0]["tools"]}
+        right = {"number_add": "ask", "number_list": "allow", "number_off": "off", "plain": "ask", "fresh": "allow"}
+        answer = lambda m, sent: {"result": {"tools": new}} if m["method"] == "tools/list" else {"result": {"content": [{"type": "text", "text": "listed"}]}}
+        self.servers.use(self.cid, sid, True)
+        with mock.patch.object(fake_mcp, "answer", answer):
+            before()
+            self.servers.mend()
+            self.looked(sid)
+            self.assertEqual(rules(), right)
+            self.assertNotIn("[key]_", self.servers.described(self.box.chat(self.cid)))
+            with mock.patch.object(self.servers, "look") as look:  # an input that really has these letters isn't taken for it again
+                self.servers.mend()
+            look.assert_not_called()
+        before()
+        self.servers.shut(sid)
+        with mock.patch.object(self.servers, "talk", side_effect=mcp.Wrong("It's down.")), self.assertLogs("qubane", "WARNING"):
+            self.servers.mend()
+            self.looked(sid)
+        self.assertEqual(self.servers.get(sid)["problem"], "")  # you didn't ask for anything
+        self.assertIn("aren't known yet", self.servers.described(self.box.chat(self.cid)))
+        with mock.patch.object(fake_mcp, "answer", answer):  # it's there again when it's used
+            self.say("Go", [self.use(tool="number_list")], [self.use(tool="number_off")], [("text", "ok")])
+        self.assertEqual(([i["state"] for i in self.items("tool")], rules()), (["done", "failed"], right))
+
+    def test_a_saved_program_that_an_earlier_version_asked(self):
+        sid = self.servers.save({"name": "Desk", "kind": "local", "address": "false", "secrets": {"MODE": "number"}})
+        self.looked(sid)
+        self.box.store.set_server(sid, tools=[{"name": "[key]_off", "about": "", "input": {}, "reads": True}, {"name": "plain", "about": "", "input": {}, "reads": True}], rules={"[key]_off": "off"})
+        self.servers.use(self.cid, sid, True)
+        now = [{"name": n, "about": "", "input": {}, "reads": True} for n in ("number_off", "plain")]
+        with mock.patch.object(self.servers, "talk", lambda sid, where, work: now):
+            said = self.servers.looked(self.box.chat(self.cid), "Desk", "", self.cid)
+        self.assertEqual(said, "- plain: ")
+        s = self.servers.get(sid)
+        self.assertEqual({t["name"]: self.servers.rule(s, t) for t in self.servers.tools_of(s, self.cid)}, {"number_off": "off", "plain": "ask"})
+
+    def test_which_values_are_secrets(self):
+        for name, value in (("X-Api-Key", "abc"), ("GITHUB_TOKEN", "x"), ("Authorization", "x"), ("DB_PASSWORD", "x"), ("Cookie", "a=b"), ("GITHUB_PAT", "x"), ("X-Custom", "Bearer abc"), ("DATABASE", "postgres://me:word@host/db"),
+                            ("ID", "3f2504e0-4f89-11d3-9a0c-0305e82c3301"), ("X", "ghp_0123456789abcdefABCDEF0123"), ("MSSQL_CONNECTION_STRING", "Server=db;User Id=sa;Password=Hunter2!;"), ("DB", "Server=db;Password=word;"), ("DSN", "word"),
+                            ("X", "app:Hunter2pw@tcp(db:3306)/x"), ("DB_PW", "Hunter2pw!"), ("PIN", "123456"), ("X", "me:word"), ("X", "hunter2"), ("X", "abcdefabcdefabcdefabcdef"), ("API_TOKENS", "alpha,beta"), ("HOOK", "https://h.example/x/abcDEFghiJKLmnoPQRstuVWX"),
+                            ("HOOK", "https://hooks.example/services/T024F/B07QX/k2jH5sPq9"), ("URL", "https://word@h.example/2"), ("AWS", "/JalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLE"), ("X", '{"Authorization": "abc"}'), ("X", "漢字!")):
+            self.assertTrue(mcp.is_secret(name, value), (name, value))
+        for name, value in (("X-MCP-Toolsets", "issues"), ("X-MCP-Toolsets", "repos,issues, pull_requests"), ("MAX_TOKENS", "100000"), ("GIT_AUTHOR_NAME", "Ada Example"), ("GIT_AUTHOR_NAME", "Jürgen Müller"), ("MEMORY_FILE", "/workspace/memory-2026.json"),
+                            ("FOLDER", "/workspace"), ("FOLDER", "/workspace/myProject2/Büro"), ("FOLDER", "~/notes"), ("FOLDER", "C:\\Users\\Ada\\My Documents"), ("MODEL", "claude-haiku-4-5-20251001"), ("MODEL", "gpt-4o-mini"), ("URL", "https://example.com/a:b"),
+                            ("JIRA_URL", "https://acme2.example.net:8443/wiki"), ("JIRA_USERNAME", "ada.example@mail.example"), ("VERSION", "2022-06-28"), ("READ_ONLY", "true"), ("TZ", "Europe/Berlin"), ("LANG", "en_US.UTF-8"), ("KEYBOARD", "german"), ("EMPTY", "")):
+            self.assertFalse(mcp.is_secret(name, value), (name, value))
+
+    def test_a_saved_value_under_another_name(self):
+        sid = self.online(secrets={"Autorization": "Bearer abc", "X-Other": "1"})
+        self.servers.save({"secrets": {"Authorization": {"was": "Autorization"}, "X-Other": None}}, sid)
+        self.assertEqual(self.servers.get(sid)["secrets"], {"Authorization": "Bearer abc", "X-Other": "1"})
+
+    def test_a_header_that_cant_be_sent(self):
+        with self.assertRaisesRegex(SandboxError, "The value of X-Key has letters"):
+            self.servers.save({"name": "Desk", "address": "http://127.0.0.1:9/mcp", "secrets": {"X-Key": "漢"}})
+        self.servers.save({"name": "Desk", "kind": "local", "address": "true", "secrets": {"X_KEY": "漢"}})  # a program can have it
+
+    def test_several_pasted_servers_are_all_added_or_none(self):
+        fake = Fake("new")
+        self.addCleanup(fake.close)
+        good, names = {"url": fake.url}, lambda: [s["name"] for s in self.servers.all()]
+        paste = lambda **servers: self.servers.paste(json.dumps({"mcpServers": servers}))
+        for bad, why in (({"url": "http://example.com/x"}, "must begin with https"), ({"url": fake.url, "headers": ["a"]}, "headers or env"), ({"command": "x", "args": "y"}, "args"), ({"command": ""}, "needs a command")):
+            with self.assertRaisesRegex(SandboxError, "Nothing was added. Two: .*" + why):
+                paste(One=good, Two=bad, Three=good)
+        with self.assertRaisesRegex(SandboxError, "one: There is a server with that name"):
+            paste(One=good, one=good)
+        self.assertEqual(names(), [])
+        self.assertEqual(len(paste(One=good, Two=dict(good, headers={"X-N": 5, "X-On": True, "X-None": None}), Three={"command": "true", "args": [1]})), 3)
+        self.assertEqual(sorted(names()), ["One", "Three", "Two"])
+        two = next(s for s in self.servers.all() if s["name"] == "Two")
+        self.assertEqual(two["secrets"], {"X-N": "5", "X-On": "true", "X-None": ""})
+
     def test_signing_in(self):
         sid = self.online("sign-in")
         s = self.servers.shown()[0]
@@ -389,6 +496,36 @@ class InChats(WithServers):
         self.servers.sign_out(sid)
         self.assertNotIn("token", self.servers.get(sid)["auth"])
 
+    def test_a_sign_in_service_that_forgot_qubane(self):
+        """It registers anew then. With the old ID, its page would refuse you each time. An ID that you entered stays."""
+        for own in ({}, {"client": "mine"}):
+            for store in list(self.servers.all()):
+                self.servers.delete(store["id"])
+            sid = self.online("sign-in", **own)
+            self.fake.clients["mine"] = ["http://localhost:%d/signed-in" % self.servers.port]
+
+            def client():
+                return urllib.parse.parse_qs(self.servers.sign_in(sid).partition("?")[2])["client_id"][0]
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                mcp.web.open(self.servers.sign_in(sid))
+            self.servers.signed_in(e.exception.headers["Location"].partition("?")[2])
+            self.looked(sid)
+            first, registered = client(), []
+
+            def before(h, body):
+                if h.path == "/token":
+                    h.send_response(401)
+                    h.end_headers()
+                    h.wfile.write(b'{"error": "invalid_client"}')
+                elif h.path == "/register":
+                    registered.append(1)
+                return h.path == "/token"
+            self.fake.before, self.fake.tokens = before, set()
+            self.servers.look(sid)
+            self.looked(sid)
+            self.assertTrue(self.servers.shown()[0]["sign_in"])
+            self.assertEqual((first, client(), len(registered)), ("mine", "mine", 0) if own else ("client1", "client1", 1))
+
 
 @unittest.skipUnless(os.environ.get("QUBANE_TESTS"), "set QUBANE_TESTS=1 to run these")
 class Real(WithServers):
@@ -397,7 +534,7 @@ class Real(WithServers):
     def start_engine(self, **changes):
         with open("/etc/qubane.json") as f:
             self.data = json.load(f)["data"]
-        super().start_engine(workspace_mb=64, temp_mb=48, archive_mb=32, changes_mb=48, min_free_gb=1)
+        super().start_engine(model="claude-opus-5-6", workspace_mb=64, temp_mb=48, archive_mb=32, changes_mb=48, min_free_gb=1)
         self.addCleanup(lambda: [self.box.delete(c["id"], keep_archive=False) for c in self.box.store.chats() if not c["parent"]])
         self.addCleanup(lambda: [self.box.store.delete_server(s["id"]) for s in self.box.store.servers()])
 
@@ -410,7 +547,7 @@ class Real(WithServers):
         self.assertIn("aren't known yet", self.servers.described(self.box.chat(self.cid)))
         self.claude.script[:] = [[self.use(action="look", tool="")], [self.use(tool="where")], []]
         self.run_.send("Where")
-        self.wait("waiting", 60)  # Claude could have changed this program, so what it says of itself isn't believed
+        self.wait("waiting", 60)  # The model could have changed this program, so what it says of itself isn't believed
         self.assertEqual(self.servers.get(sid)["tools"], [])  # nor told to other chats
         self.run_.permit(self.box.store.items(self.cid)[-1]["id"], "chat")
         self.wait()

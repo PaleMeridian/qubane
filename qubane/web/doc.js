@@ -1,4 +1,4 @@
-// A calm editor for Markdown documents that Claude writes with you: it looks like the finished text. Blocks you don't touch
+// A calm editor for Markdown documents that the model writes with you: it looks like the finished text. Blocks you don't touch
 // are written back exactly as they were.
 import { el, markdown, plain } from "/md.js";
 import { icon } from "/icons.js";
@@ -39,8 +39,8 @@ function inline(node, bare, inside = "") { // bare: without escaping signs that 
     else if ((tag === "I" || tag === "EM" || slope === "italic") && slope !== "normal") around("*");
     else if (["S", "DEL", "STRIKE"].includes(tag)) around("~~");
     else if (tag === "A" && (n.dataset.href || n.getAttribute("href"))) {
-      const t = words(), to = n.dataset.href || n.getAttribute("href").replace(/[()\s<>]/g, (c) => "%" + c.charCodeAt(0).toString(16).padStart(2, "0"));
-      if (t.trim()) out += clean(n.textContent) === to && !n.dataset.title && /^https?:/.test(to) ? to : "[" + t + "](" + to + (n.dataset.title || "") + ")";
+      const t = words(), own = clean(n.textContent), to = n.dataset.bare !== undefined && /^https?:\S*$/i.test(own) ? own : n.dataset.href || n.getAttribute("href").replace(/[()\s<>]/g, (c) => "%" + c.charCodeAt(0).toString(16).padStart(2, "0"));
+      if (t.trim()) out += own === to && !n.dataset.title && /^https?:/.test(to) ? to : "[" + t + "](" + to + (n.dataset.title || "") + ")";
       last = "";
     } else out += words();
   }
@@ -94,7 +94,8 @@ function block(node, bare) {
   if (inner || node.querySelector("p, div, h1, h2, h3, h4, h5, h6, ul, ol, blockquote, pre, table")) return parts();
   if (/^H[1-6]$/.test(tag)) { const t = inline(node, bare).replace(/\\?\n\s*/g, " ").trim(); return t && "#".repeat(Number(tag[1])) + " " + t + (/(^|\s)#+$/.test(t) ? " #" : ""); }
   const t = inline(node, bare).trim();
-  return bare ? t : t.replace(/^(\s*)(#{1,6}\s|>|[-+]\s|\d+[.)]\s|---+$)/gm, (m, a, b) => a + (/^\d/.test(b) ? b.replace(/[.)]/, "\\$&") : "\\" + b));
+  const kept = (m, name) => "[" + name.replace(/\\(?=[\\`*_[\]~])/g, "") + "]:"; // "[1]: https://..." says where links elsewhere in the text lead
+  return bare ? t : t.replace(/^\\\[([^\n]+?)\\\]:(?=\s)/gm, kept).replace(/^(\s*)(#{1,6}\s|>|[-+]\s|\d+[.)]\s|---+$)/gm, (m, a, b) => a + (/^\d/.test(b) ? b.replace(/[.)]/, "\\$&") : "\\" + b));
 }
 const same = (text, node) => { const flat = (n) => clean(n.textContent).replace(/\s+/g, " ").trim(), kinds = (l) => l.map((n) => n.tagName + n.querySelectorAll("b, strong, i, em, code, a, li, td, th").length).join(); const got = plain(text, shape).map(([n]) => n); return got.map(flat).join(" ").trim() === flat(node) && (got.length === 1 ? kinds(got) === kinds([node]) : !got.length === !flat(node)); };
 function write(node) { // as few escapes as possible: only when the plain way would be read differently
@@ -177,6 +178,7 @@ export function merge(base, mine, theirs) { // by line, so that a list or a tabl
 
 const FRONT = /^---[ \t]*\n((?:[^\n]*\n)*?)---[ \t]*(?=\n|$)/; // settings at the top of a file, as some programs want them
 const front = (text) => { const m = text.match(FRONT); return m && /^[\w-]+\s*:/m.test(m[1]) ? m : null; };
+export const withoutFront = (text) => text.slice(front(text)?.[0].length || 0);
 function cut(text) { // the blocks of a text, and the empty lines before each
   const top = front(text), out = [], rows = text.split("\n");
   let skip = 0, last = 0;
@@ -279,7 +281,7 @@ export async function docView({ changed }) {
       if (!/^(https?:\/\/|mailto:|#|[\w./-])\S*$/.test(address) || /^(javascript|data|vbscript):/i.test(address)) throw new Error("The address must look like https://example.com.");
       setTimeout(() => {
         again();
-        if (old?.isConnected) { old.dataset.href = address; delete old.dataset.title; if (/^https?:/i.test(address)) old.href = address; else old.removeAttribute("href"); }
+        if (old?.isConnected) { old.dataset.href = address; delete old.dataset.title; delete old.dataset.bare; if (/^https?:/i.test(address)) old.href = address; else old.removeAttribute("href"); }
         else {
           if (range.collapsed) { document.execCommand("insertText", false, address); const { anchorNode: n, anchorOffset: k } = s; if (n.nodeType === 3 && k >= address.length) s.setBaseAndExtent(n, k - address.length, n, k); }
           document.execCommand("createLink", false, address);
@@ -404,12 +406,12 @@ export async function docView({ changed }) {
     const s = getSelection();
     t ? s.collapse(t, left) : s.collapse(n, 0);
   };
-  const sources = (t) => cut(t).map((b) => b.source), read = (bytes) => { let t = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); bom = t[0] === "\ufeff"; if (bom) t = t.slice(1); crlf = t.includes("\r\n") && !/(^|[^\r])\n/.test(t); return crlf ? t.replace(/\r\n/g, "\n") : t; };
+  const sources = (t) => cut(t).map((b) => b.source), read = (bytes) => { let t; try { t = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { throw new Error("This file isn't UTF-8 text, so it can only be read here."); } if (/\r(?!\n)/.test(t)) throw new Error("This file has line breaks in it that would be lost by editing, so it can only be read here."); bom = t[0] === "\ufeff"; if (bom) t = t.slice(1); crlf = t.includes("\r\n") && !/(^|[^\r])\n/.test(t); return crlf ? t.replace(/\r\n/g, "\n") : t; };
   const view = {
-    node, dirty: () => stale, busy: () => composing, fixed: false,
+    node, dirty: () => stale, busy: () => composing, fixed: "", // why it can't be edited
     async load(bytes, again) {
       const old = again ? sources(saved) : null, p = edit && again && page.contains(document.activeElement) ? place() : null;
-      try { saved = read(bytes); } catch { if (again) throw new Error("It isn't UTF-8 text any more."); view.fixed = true; saved = new TextDecoder().decode(bytes); } // in another encoding: saving would damage it
+      try { saved = read(bytes); view.fixed = ""; } catch (e) { if (again && edit) throw e; view.fixed = e.message; saved = new TextDecoder().decode(bytes); } // saving would damage it
       stale = false;
       draft = null;
       show(saved, old);
@@ -442,7 +444,7 @@ export async function docView({ changed }) {
       if (!edit) draft = all;
       show(all, sources(mine));
       back(p);
-      return m.clash ? "You and Claude changed the same part. Yours is kept." : null;
+      return m.clash ? "You and the model changed the same part. Yours is kept." : null;
     },
     text: () => (edit ? text() : draft ?? saved),
     onclose: () => document.removeEventListener("selectionchange", tell),

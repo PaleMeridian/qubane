@@ -1,4 +1,4 @@
-"""Reads the text of Word and Excel files, to tell Claude what you changed in one. Only the standard library is used.
+"""Reads the text of Word and Excel files, to tell the model what you changed in one. Only the standard library is used.
 The files come from chats, so everything has a limit: a small file can be made to unfold into gigabytes."""
 
 import io

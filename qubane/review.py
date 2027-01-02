@@ -1,6 +1,6 @@
-"""\"Review changes\": Claude works on a layer over the real folder, and only what you approve is written to it.
+"""\"Review changes\": the model works on a layer over the real folder, and only what you approve is written to it.
 
-Everything in the layer is Claude's and can be anything: links, odd names, files that change while they are read.
+Everything in the layer is the model's and can be anything: links, odd names, files that change while they are read.
 So the real folder is only ever touched through opened folders, never following a link, and by Qubane itself,
 not by the root helper."""
 
@@ -24,11 +24,11 @@ SHOWN = 400000         # characters of one difference
 RESERVED = re.compile(r"^(con|prn|aux|nul|com\d|lpt\d)(\.|$)", re.I)
 
 
-def inside(root, path, flags=os.O_RDONLY, mode=0):
-    """Open something below an opened folder. Refuses links anywhere on the way, and paths that lead out."""
+def inside(root, path, flags=os.O_RDONLY, how=0x08 | 0x04 | 0x02):
+    """Open something below an opened folder. Refuses links anywhere on the way, and paths that lead out (beneath, no links, no magic links)."""
     libc = ctypes.CDLL(None, use_errno=True)
-    how = (ctypes.c_uint64 * 3)(flags | os.O_CLOEXEC, mode, 0x08 | 0x04 | 0x02)  # beneath, no links, no magic links
-    fd = libc.syscall(437, root, os.fsencode(path or "."), ctypes.byref(how), ctypes.sizeof(how))
+    asked = (ctypes.c_uint64 * 3)(flags | os.O_CLOEXEC, 0, how)
+    fd = libc.syscall(437, root, os.fsencode(path or "."), ctypes.byref(asked), ctypes.sizeof(asked))
     if fd < 0:
         n = ctypes.get_errno()
         raise OSError(n, os.strerror(n), path)
@@ -106,6 +106,15 @@ def alike(a, b, path, other=None):
                 return False
             if not one:
                 return True
+
+
+def alike_in(layer, real, path, to):
+    """The same for a real file and one in the chat's view of the folder."""
+    fd = os.open(layer, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        return alike(real, fd, path, to)
+    finally:
+        os.close(fd)
 
 
 def in_git(path, windows):
@@ -219,7 +228,12 @@ class Reviews:
                 entry["data"] = r[at:at + entry["size"]]
                 at += entry["size"]
             out.append(entry)
-        return out
+        # What you approved or took back can't leave the layer while a program uses the folder. It is no change any more.
+        settled = {(path, stamp) for d in self._drops(cid, name) for path, stamp in d["seen"].items()}
+        return [e for e in out if (e["path"], e.get("stamp")) not in settled]
+
+    def _drops(self, cid, name):
+        return [d for f in self.box.store.folders(cid) if f["name"] == name for d in json.loads(f["drops"]) if isinstance(d, dict)]
 
     @contextlib.contextmanager
     def _real(self, folder, write=False):
@@ -230,10 +244,9 @@ class Reviews:
                 raise OSError("The drive %s isn't mounted in WSL, so Qubane can't write there." % folder["path"][:2])
             place = "/run/qubane/%s/stage/%s" % (folder["chat"], folder["name"])
         # No links on the whole way: another chat may be able to change a folder above this one.
-        how = (ctypes.c_uint64 * 3)(os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, 0, 0x04 | 0x02)
-        libc = ctypes.CDLL(None, use_errno=True)
-        fd = libc.syscall(437, -100, os.fsencode(place), ctypes.byref(how), ctypes.sizeof(how))
-        if fd < 0:
+        try:
+            fd = inside(-100, place, os.O_RDONLY | os.O_DIRECTORY, 0x04 | 0x02)
+        except OSError:
             raise OSError("%s isn't there any more, or it's a link now." % folder["path"])
         try:
             yield fd
@@ -247,7 +260,7 @@ class Reviews:
         base, found, new = self.box.store.base(cid, name), set(), False
         windows = folder["kind"] == "windows"
         stored, layer, copied, had, compared = None, "/run/qubane/%s/shared/%s" % (cid, name), 0, self.compared.get((cid, name), {}), {}
-        with contextlib.suppress(OSError):  # this drive can't be under a layer, so Claude works on a copy from this moment
+        with contextlib.suppress(OSError):  # this drive can't be under a layer, so the model works on a copy from this moment
             copied = os.stat(self.box._dir(cid, "changes", name, "base", "")).st_ctime_ns
 
         def same(path, size, stamp):
@@ -266,11 +279,7 @@ class Reviews:
                         stored = {e["path"]: e["data"] for e in self._raw(cid, name, MOST_MB) if e.get("content")}
                     result = path in stored and read(real, path, size) == stored[path]
                 else:
-                    fd = os.open(layer, os.O_RDONLY | os.O_DIRECTORY)
-                    try:
-                        result = alike(fd, real, path)
-                    finally:
-                        os.close(fd)
+                    result = alike_in(layer, real, path, path)
             except OSError:
                 return False
             compared[path] = [key, result]
@@ -279,7 +288,7 @@ class Reviews:
         def runs_now(e):
             return bool(e["mode"] & 0o111) and not windows and not self._runs(real, e["path"])
         with self._real(folder) as real:
-            entries = self._raw(cid, name)
+            entries, then = self._raw(cid, name), {d["path"]: d["real"] for d in self._drops(cid, name) if "real" in d}  # The model still sees what it was like when you reviewed it
             homes = {os.path.dirname(e["path"]) for e in entries}
             gone = [e["path"] for e in entries if e["kind"] == "gone" and not in_git(e["path"], windows)]
             twin = twins(gone, windows)
@@ -295,8 +304,8 @@ class Reviews:
                 if e["path"] not in base:
                     now = look(real, e["path"], deep=e["kind"] == "gone")
                     if copied and now and isinstance(now[2], int) and now[0] != "folder" and now[2] > copied:
-                        now = ["changed after it was copied for Claude", 0, 0]
-                    base[e["path"]], new = now, True
+                        now = ["changed after it was copied for the model", 0, 0]
+                    base[e["path"]], new = then.get(e["path"], now), True
 
             homes = [e["path"] for e in entries if e["kind"] == "folder" and e["fresh"] and (look(real, e["path"]) or [0])[0] == "folder"]
             for path in self._missing(real, homes, {e["path"]: e["kind"] for e in entries}, windows) if homes and not any(e["kind"] == "more" for e in entries) else ():
@@ -309,11 +318,7 @@ class Reviews:
                 if had.get((old, to), [None])[0] != key:
                     try:
                         if os.path.ismount(layer):
-                            fd = os.open(layer, os.O_RDONLY | os.O_DIRECTORY)
-                            try:
-                                result = alike(real, fd, old, to)
-                            finally:
-                                os.close(fd)
+                            result = alike_in(layer, real, old, to)
                         else:
                             result = to in stored and read(real, old, len(stored[to])) == stored[to]
                     except OSError:
@@ -337,11 +342,11 @@ class Reviews:
         return len(found) - parts  # what was renamed is one change
 
     def commits(self, cid, folder):
-        """Did Claude change a git history, such as with a commit, a stash or a tag? That never reaches the real folder."""
+        """Did the model change a git history, such as with a commit, a stash or a tag? That never reaches the real folder."""
         return any(re.search(r"(^|/)\.git/(modules/.+/)?(HEAD|packed-refs|refs/(?!remotes/).+)$", e["path"], re.I) and e["kind"] in ("file", "gone") for e in self._raw(cid, folder["name"]))
 
     def _missing(self, real, fresh, paths, windows, most=1000):
-        """In folders that Claude deleted and made again, what isn't in the layer counts as deleted. fresh: those folders."""
+        """In folders that the model deleted and made again, what isn't in the layer counts as deleted. fresh: those folders."""
         out, todo, looked = [], list(fresh), 0
         while todo and len(out) < most and looked < 5000:
             path, looked = todo.pop(), looked + 1
@@ -356,7 +361,7 @@ class Reviews:
         return out
 
     def snapshot(self, cid, folder):
-        """Freeze what Claude changed, so that what you approve is exactly what you saw."""
+        """Freeze what the model changed, so that what you approve is exactly what you saw."""
         name, folder = folder["name"], dict(folder, chat=cid)
         self.note(cid, folder)
         base, windows = self.box.store.base(cid, name), folder["kind"] == "windows"
@@ -375,6 +380,9 @@ class Reviews:
             if home:
                 more["within"] = home
             problem = more.pop("problem", None) or bad_name(path, windows and what != "deleted")
+            wall = next((b for b in blocked if path.startswith(b + "/")), None)
+            if wall and not problem:
+                problem = "The file %s is in the way. Delete it first." % visible(wall)
             changes.append(dict(more, id=len(changes), path=path, what=what, now=now, problem=problem,
                                 conflict=not problem and path in base and base[path] != now))
             return len(changes) - 1
@@ -392,8 +400,9 @@ class Reviews:
             paths, data = {e["path"] for e in entries}, {}
             twin = twins([e["path"] for e in entries if e["kind"] == "gone" and not in_git(e["path"], windows)], windows)
             stamps, idle = {e["path"]: e["stamp"] for e in entries if e.get("stamp")}, []  # idle: in the layer, but no change
-            # Folders that Claude deleted and made again: what isn't in the layer there counts as deleted.
+            # Folders that the model deleted and made again: what isn't in the layer there counts as deleted.
             fresh = [e["path"] for e in entries if e["kind"] == "folder" and e["fresh"] and (look(real, e["path"]) or [0])[0] == "folder"]
+            blocked = [e["path"] for e in entries if e["kind"] == "folder" and not twin(e["path"]) and (look(real, e["path"]) or ["folder"])[0] != "folder"]  # where you have a file
             for e in entries:
                 path, kind = e["path"], e["kind"]
                 if kind == "more":
@@ -410,10 +419,11 @@ class Reviews:
                         idle.append(path)
                 elif kind == "folder":
                     if now and now[0] != "folder":
-                        add(path, "new folder", problem="A file with this name is in the way. Delete it first.")
+                        if not any(p.startswith(path + "/") and not in_git(p, windows) for p in paths):  # else what is in it says so, and can be taken back one by one
+                            add(path, "new folder", problem="A file with this name is in the way. Delete it first.")
                     elif not now and not any(p.startswith(path + "/") for p in paths):
                         add(path, "new folder")
-                    if now and not any(path == f or path.startswith(f + "/") for f in fresh):
+                    if now and now[0] == "folder" and not any(path == f or path.startswith(f + "/") for f in fresh):
                         idle.append(path)
                 elif kind == "file":
                     if now and now[0] == "folder":
@@ -474,7 +484,7 @@ class Reviews:
 
     @staticmethod
     def _join(real, changes, data, twin, windows, layer):
-        """What Claude only renamed or moved is one change, "renamed". The deleted and the new files it consists of stay in
+        """What the model only renamed or moved is one change, "renamed". The deleted and the new files it consists of stay in
         the list with "part": they aren't shown, and are dropped with it. Else you could apply one without the other."""
         gone = {c["path"]: c for c in changes if c["what"] == "deleted" and not c["problem"] and not c.get("within")}
         # Also those too large to be shown: to rename the real file, its new contents aren't needed, only compared.
@@ -492,11 +502,7 @@ class Reviews:
                 if to in data:
                     return read(real, old, len(data[to])) == data[to]
                 if os.path.ismount(layer):
-                    fd = os.open(layer, os.O_RDONLY | os.O_DIRECTORY)
-                    try:
-                        return alike(real, fd, old, to)
-                    finally:
-                        os.close(fd)
+                    return alike_in(layer, real, old, to)
             return False
         for old, to, folder, files in moves(real, gone, {p: c["size"] for p, c in new.items()}, same, lambda p: not twin(p) and look(real, p)):
             parts = [gone.pop(old)] + [new.pop(p) for p in files]
@@ -572,9 +578,14 @@ class Reviews:
             return {"note": "A link to " + visible(change["to"])}
         if change["what"] == "deleted":
             if change["folder"]:
-                return {"note": "The folder and everything in it: %d files." % change["files"]}
+                return {"note": "The folder and everything in it: %d %s." % (change["files"], "file" if change["files"] == 1 else "files")}
             folder = dict(next(f for f in self.box.store.folders(cid) if f["name"] == name), chat=cid)
             with self._real(folder) as real:
+                if change["now"][0] == "link":
+                    with parent(real, change["path"]) as (fd, last):
+                        return {"note": "A link to " + visible(os.readlink(last, dir_fd=fd))}
+                if change["now"][0] != "file":
+                    return {"note": "This isn't an ordinary file."}
                 data = read(real, change["path"], SHOWN)
             if PICTURE.search(change["path"]) and b"\0" in data and change["size"] <= MOST_PICTURE:
                 return {"pictures": ["old"], "name": change["path"]}
@@ -597,7 +608,7 @@ class Reviews:
         return {"diff": text[:SHOWN], "cut": len(text) > SHOWN} if text else {"note": "Its contents stay the same. It becomes a program that can be run." if change.get("runs") and change["what"] == "changed" else "The file is empty."}
 
     def picture(self, cid, name, token, n, which):
-        """The bytes of a picture, before or after Claude changed it."""
+        """The bytes of a picture, before or after the model changed it."""
         place, listed = self._load(cid, name, token)
         change = listed["changes"][n]
         if change["what"] == "deleted" and which == "old":

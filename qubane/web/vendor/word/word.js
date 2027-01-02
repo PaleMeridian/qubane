@@ -154,7 +154,7 @@ function offset(p, node, at) { const r = document.createRange(); r.selectNodeCon
 function spanOf(r) { // [[paragraph, place], [paragraph, place]], or null when it isn't in text that can be changed
   const a = paraOf(r.startContainer), b = paraOf(r.endContainer), list = paras();
   if (a && b) return [[a, offset(a, r.startContainer, r.startOffset)], [b, offset(b, r.endContainer, r.endOffset)]];
-  const inside = list.filter((p) => r.intersectsNode ? r.intersectsNode(p) : false); // from Ctrl+A, for example
+  const inside = list.filter((p) => r.intersectsNode(p)); // from Ctrl+A, for example
   if (!inside.length) return null;
   const last = inside[inside.length - 1];
   return [a ? [a, offset(a, r.startContainer, r.startOffset)] : [inside[0], 0], b ? [b, offset(b, r.endContainer, r.endOffset)] : [last, say(onPage(last)).length]];
@@ -395,8 +395,9 @@ async function draw() { // the document as it is in xml now
   const copy = xml.cloneNode(true);
   for (const name of ["sdt", "fldSimple", "moveTo", "bdo", "dir", "customXml"]) for (const n of [...copy.getElementsByTagNameNS(W, name)].reverse()) n.replaceWith(...[...(inside(n)?.children || [])].filter((c) => !/Pr$/.test(c.localName))); // the renderer leaves out what is in these
   for (const n of [...copy.getElementsByTagNameNS(W, "noBreakHyphen")]) { const t = copy.createElementNS(W, "w:t"); t.textContent = "\u2011"; n.replaceWith(t); }
+  for (const name of ["footnoteReference", "endnoteReference"]) for (const n of copy.getElementsByTagNameNS(W, name)) kid(kid(n.parentNode, "rPr"), "vertAlign")?.remove(); // it draws such a piece twice, and counts it twice. Its number is raised anyway
   all(copy).forEach((p, i) => { const mark = copy.createElementNS(W, "w:bookmarkStart"); mark.setAttributeNS(W, "w:id", 900000 + i); mark.setAttributeNS(W, "w:name", "qubane-" + i); const props = kid(p, "pPr"); props ? props.after(mark) : p.prepend(mark); });
-  const temporary = zip.clone();
+  const temporary = Object.assign(zip.clone(), { files: Object.assign(Object.create(null), zip.files) }); // clone() shares the list of files, so what is only for drawing would be saved too
   temporary.file(main, new XMLSerializer().serializeToString(copy), { createFolders: false });
   await counting(temporary, copy);
   temporary.file(main, new XMLSerializer().serializeToString(copy), { createFolders: false });
@@ -437,6 +438,7 @@ function fit() { // for a page that's wider than the panel, first its margins ge
   page.style.zoom = Math.max(0.35, scale);
 }
 addEventListener("resize", fit);
+addEventListener("focus", () => parent.postMessage({ event: "focus" }, "*"));
 function setEdit(on) {
   editing = on;
   page.classList.toggle("editing", on);
@@ -461,7 +463,6 @@ const does = {
     await draw();
     base = texts(xml);
     if (old) { flash(old); back(c); }
-    return { parts: page.querySelectorAll("p").length, editable: paras().length };
   },
   edit({ on }) {
     setEdit(on);

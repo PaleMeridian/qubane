@@ -1,6 +1,6 @@
 // A terminal in the chat's container, in the panel next to the chat.
 import { el } from "/md.js";
-import { app, attempt, whileSeen } from "/ui.js";
+import { app, attempt, messages, whileSeen } from "/ui.js";
 import { closePanel, openPanel, panelOpen } from "/panel.js";
 
 let library = null;
@@ -78,19 +78,10 @@ export async function openTerminal() {
     note.textContent = "";
     send();
     app.filesChanged?.();
-    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
-    let rest = "";
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      const lines = (rest + value).split("\n");
-      rest = lines.pop();
-      for (const one of lines) {
-        const m = JSON.parse(one);
-        if (m.output) await new Promise((shown) => term.write(Uint8Array.from(atob(m.output), (c) => c.charCodeAt(0)), shown)); // so a flood waits for the screen
-        again = false;
-        if (m.over) return over("The shell has ended.");
-      }
+    for await (const m of messages(r)) {
+      if (m.output) await new Promise((shown) => term.write(Uint8Array.from(atob(m.output), (c) => c.charCodeAt(0)), shown)); // so a flood waits for the screen
+      again = false;
+      if (m.over) return over("The shell has ended.");
     }
     over("The connection was lost.");
   };
